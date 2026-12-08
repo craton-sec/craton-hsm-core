@@ -25,7 +25,6 @@
 //! which maps to `CKR_DEVICE_ERROR` / `CKR_GENERAL_ERROR` at the C ABI layer.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::LazyLock;
 
 use parking_lot::Mutex;
 use rand::RngCore;
@@ -254,34 +253,74 @@ impl Default for EntropyHealthMonitor {
 // Global monitor singleton + HealthMonitoredRng wrapper
 // ===========================================================================
 
-/// Latched error flag for the global monitor. Once set, every subsequent
-/// `global_observe` returns `GeneralError`. We use a separate `AtomicBool`
-/// in addition to the monitor's own state so the FIPS-style error state
-/// survives even if the monitor lock is poisoned by a panicking thread.
-static GLOBAL_ENTROPY_ERROR: AtomicBool = AtomicBool::new(false);
+/// An SP 800-90B monitor with a latched error state. Once a continuous test
+/// fails (or the startup test does), every later `observe` fails too. The
+/// flag lives outside the monitor's lock so the error state survives a
+/// poisoned lock.
+pub struct LatchedMonitor {
+    error: AtomicBool,
+    /// Created (and startup-tested) on first use.
+    monitor: Mutex<Option<EntropyHealthMonitor>>,
+}
 
-/// Global SP 800-90B health monitor. Lazily initialised on first use; the
-/// startup test is performed by reading [`STARTUP_SAMPLES`] bytes from
-/// `OsRng` directly (the only legitimate raw-`OsRng` consumption in the
-/// codebase outside of self-tests).
-static GLOBAL_MONITOR: LazyLock<Mutex<EntropyHealthMonitor>> = LazyLock::new(|| {
-    use rand::rngs::OsRng;
-    let mut monitor = EntropyHealthMonitor::new();
-    let mut startup = [0u8; STARTUP_SAMPLES];
-    OsRng.fill_bytes(&mut startup);
-    if let Err(e) = monitor.startup_test(&startup) {
-        tracing::error!(
-            "SP 800-90B startup health test FAILED during global monitor init: {:?} \
-             — entropy source is unhealthy",
-            e
-        );
-        GLOBAL_ENTROPY_ERROR.store(true, Ordering::Release);
+impl LatchedMonitor {
+    pub const fn new() -> Self {
+        Self {
+            error: AtomicBool::new(false),
+            monitor: Mutex::new(None),
+        }
     }
-    // Defensive zeroize of the startup buffer.
-    use zeroize::Zeroize;
-    startup.zeroize();
-    Mutex::new(monitor)
-});
+
+    /// Whether this monitor has tripped into its (sticky) error state.
+    pub fn is_error_state(&self) -> bool {
+        self.error.load(Ordering::Acquire)
+    }
+
+    /// Feed bytes through the monitor. The caller MUST NOT use `bytes` when
+    /// this returns an error.
+    pub fn observe(&self, bytes: &[u8]) -> HsmResult<()> {
+        if self.is_error_state() {
+            return Err(HsmError::GeneralError);
+        }
+        let mut guard = self.monitor.lock();
+        let monitor = guard.get_or_insert_with(|| {
+            // The startup test reads STARTUP_SAMPLES bytes from OsRng
+            // directly: the only legitimate raw-OsRng use outside self-tests.
+            use rand::rngs::OsRng;
+            let mut monitor = EntropyHealthMonitor::new();
+            let mut startup = [0u8; STARTUP_SAMPLES];
+            OsRng.fill_bytes(&mut startup);
+            if let Err(e) = monitor.startup_test(&startup) {
+                tracing::error!(
+                    "SP 800-90B startup health test FAILED: {:?} — entropy source is unhealthy",
+                    e
+                );
+                self.error.store(true, Ordering::Release);
+            }
+            use zeroize::Zeroize;
+            startup.zeroize();
+            monitor
+        });
+        if self.is_error_state() {
+            return Err(HsmError::GeneralError);
+        }
+        monitor.observe(bytes).inspect_err(|_| {
+            tracing::error!(
+                "SP 800-90B continuous health test FAILED — monitor entering error state"
+            );
+            self.error.store(true, Ordering::Release);
+        })
+    }
+}
+
+impl Default for LatchedMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The process-wide monitor every production entropy read goes through.
+static GLOBAL_MONITOR: LatchedMonitor = LatchedMonitor::new();
 
 /// Whether the global entropy health monitor has tripped into error state.
 ///
@@ -291,7 +330,7 @@ static GLOBAL_MONITOR: LazyLock<Mutex<EntropyHealthMonitor>> = LazyLock::new(|| 
 /// lifetime of the process, matching FIPS 140-3 §7.3 "module shall enter an
 /// error state".
 pub fn global_is_error_state() -> bool {
-    GLOBAL_ENTROPY_ERROR.load(Ordering::Acquire)
+    GLOBAL_MONITOR.is_error_state()
 }
 
 /// Feed a slice of entropy bytes through the global SP 800-90B monitor.
@@ -300,42 +339,7 @@ pub fn global_is_error_state() -> bool {
 /// has previously failed). The caller MUST refuse to use the observed bytes
 /// when this returns an error.
 pub fn global_observe(bytes: &[u8]) -> HsmResult<()> {
-    if GLOBAL_ENTROPY_ERROR.load(Ordering::Acquire) {
-        return Err(HsmError::GeneralError);
-    }
-    // Force the lazy init (which performs the startup test) — this also
-    // sets GLOBAL_ENTROPY_ERROR if startup fails, so re-check after.
-    let monitor = &*GLOBAL_MONITOR;
-    if GLOBAL_ENTROPY_ERROR.load(Ordering::Acquire) {
-        return Err(HsmError::GeneralError);
-    }
-    let mut guard = monitor.lock();
-    match guard.observe(bytes) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            tracing::error!(
-                "SP 800-90B continuous health test FAILED — global monitor entering error state"
-            );
-            GLOBAL_ENTROPY_ERROR.store(true, Ordering::Release);
-            Err(e)
-        }
-    }
-}
-
-/// Reset the global monitor's error state. **Test-only**: in production the
-/// error state is intentionally sticky for the process lifetime.
-#[cfg(test)]
-pub fn global_reset_for_tests() {
-    GLOBAL_ENTROPY_ERROR.store(false, Ordering::Release);
-    let mut guard = GLOBAL_MONITOR.lock();
-    *guard = EntropyHealthMonitor::new();
-    // Re-run startup with fresh OsRng entropy so subsequent observes work.
-    use rand::rngs::OsRng;
-    let mut startup = [0u8; STARTUP_SAMPLES];
-    OsRng.fill_bytes(&mut startup);
-    let _ = guard.startup_test(&startup);
-    use zeroize::Zeroize;
-    startup.zeroize();
+    GLOBAL_MONITOR.observe(bytes)
 }
 
 /// `RngCore` implementation that wraps an underlying entropy source and
@@ -357,6 +361,9 @@ pub fn global_reset_for_tests() {
 /// host application across the C ABI boundary.
 pub struct HealthMonitoredRng {
     source: RngSource,
+    /// The global monitor in production; a private one in tests, so a test
+    /// that trips it cannot abort unrelated DRBG users in the same process.
+    monitor: &'static LatchedMonitor,
 }
 
 /// Entropy source backing a [`HealthMonitoredRng`].
@@ -404,16 +411,28 @@ impl HealthMonitoredRng {
     pub fn new() -> Self {
         Self {
             source: RngSource::Os(OsEntropySource),
+            monitor: &GLOBAL_MONITOR,
         }
     }
 
     /// Test-only constructor accepting an arbitrary entropy source so that
     /// integration tests can inject known-bad entropy (e.g. all-zero) and
     /// verify the monitor trips.
+    /// The monitor is private to this RNG.
     #[cfg(test)]
     pub fn with_source(source: Box<dyn EntropySource + Send + Sync>) -> Self {
+        Self::with_monitor(source, Box::leak(Box::new(LatchedMonitor::new())))
+    }
+
+    /// Test-only: an injected source sharing `monitor` with other RNGs.
+    #[cfg(test)]
+    pub fn with_monitor(
+        source: Box<dyn EntropySource + Send + Sync>,
+        monitor: &'static LatchedMonitor,
+    ) -> Self {
         Self {
             source: RngSource::Injected(source),
+            monitor,
         }
     }
 }
@@ -439,7 +458,7 @@ impl RngCore for HealthMonitoredRng {
 
     fn fill_bytes(&mut self, dest: &mut [u8]) {
         self.source.fill(dest);
-        if let Err(e) = global_observe(dest) {
+        if let Err(e) = self.monitor.observe(dest) {
             // Catastrophic entropy-source failure. Zero the buffer so no
             // observed-bad bytes leak into key material, and abort the
             // process. See module-level FIPS rationale above.
@@ -455,7 +474,9 @@ impl RngCore for HealthMonitoredRng {
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
         self.source.fill(dest);
-        global_observe(dest).map_err(|_| rand::Error::new("SP 800-90B health test failed"))
+        self.monitor
+            .observe(dest)
+            .map_err(|_| rand::Error::new("SP 800-90B health test failed"))
     }
 }
 
@@ -564,150 +585,85 @@ mod tests {
         assert!(fresh.observe(&[1, 2, 3]).is_err());
     }
 
-    /// HealthMonitoredRng with a healthy pseudo-random source should not
-    /// trip the global monitor (modulo the global-state caveat — we run
-    /// this with a reset).
-    #[test]
-    fn test_health_monitored_rng_healthy_source() {
-        global_reset_for_tests();
-
-        struct Pseudo(u32);
-        impl EntropySource for Pseudo {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    // xorshift-ish — produces a varied byte stream
-                    self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-                    *b = (self.0 >> 24) as u8;
-                }
+    struct Pseudo(u32);
+    impl EntropySource for Pseudo {
+        fn fill(&mut self, dest: &mut [u8]) {
+            for b in dest.iter_mut() {
+                self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+                *b = (self.0 >> 24) as u8;
             }
         }
+    }
 
-        let mut rng = HealthMonitoredRng::with_source(Box::new(Pseudo(0xDEADBEEF)));
+    struct Constant(u8);
+    impl EntropySource for Constant {
+        fn fill(&mut self, dest: &mut [u8]) {
+            dest.fill(self.0);
+        }
+    }
+
+    fn private_monitor() -> &'static LatchedMonitor {
+        Box::leak(Box::new(LatchedMonitor::new()))
+    }
+
+    /// A healthy pseudo-random source does not trip the monitor.
+    #[test]
+    fn test_health_monitored_rng_healthy_source() {
+        let monitor = private_monitor();
+        let mut rng = HealthMonitoredRng::with_monitor(Box::new(Pseudo(0xDEADBEEF)), monitor);
         let mut buf = [0u8; 64];
         rng.fill_bytes(&mut buf);
-        assert!(!global_is_error_state());
+        assert!(!monitor.is_error_state());
         assert!(buf.iter().any(|&b| b != 0));
     }
 
     /// `try_fill_bytes` returns Err (rather than aborting) when the source
-    /// trips the monitor — useful for unit-testing the failure path without
-    /// killing the test runner via `std::process::abort()`.
+    /// trips the monitor, and the error state is sticky for every RNG that
+    /// shares the monitor.
     #[test]
     fn test_health_monitored_rng_try_fill_detects_bad_source() {
-        global_reset_for_tests();
-
-        struct AllZero;
-        impl EntropySource for AllZero {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    *b = 0;
-                }
-            }
-        }
-
-        let mut rng = HealthMonitoredRng::with_source(Box::new(AllZero));
-        // Feed enough zero bytes to trip the repetition count test (41
-        // identical bytes).
+        let monitor = private_monitor();
+        let mut rng = HealthMonitoredRng::with_monitor(Box::new(Constant(0)), monitor);
+        // 128 zero bytes trip the repetition count test (41 identical bytes).
         let mut buf = [0u8; 128];
-        let result = rng.try_fill_bytes(&mut buf);
         assert!(
-            result.is_err(),
+            rng.try_fill_bytes(&mut buf).is_err(),
             "all-zero source must trip SP 800-90B repetition count test"
         );
         assert!(
-            global_is_error_state(),
-            "global monitor should latch into error state after failure"
+            monitor.is_error_state(),
+            "monitor must latch into error state"
         );
 
-        // Once latched, subsequent observations must also fail without needing
-        // to actually re-trip the underlying counter.
-        struct Pseudo(u32);
-        impl EntropySource for Pseudo {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-                    *b = (self.0 >> 24) as u8;
-                }
-            }
-        }
-        let mut rng2 = HealthMonitoredRng::with_source(Box::new(Pseudo(0xABCD)));
+        let mut rng2 = HealthMonitoredRng::with_monitor(Box::new(Pseudo(0xABCD)), monitor);
         let mut buf2 = [0u8; 32];
         assert!(
             rng2.try_fill_bytes(&mut buf2).is_err(),
-            "monitor error state must persist across HealthMonitoredRng instances"
+            "error state must persist across HealthMonitoredRng instances"
         );
-
-        // Reset so subsequent tests aren't impacted.
-        global_reset_for_tests();
     }
 
-    /// Constant non-zero source: same as all-zero but with byte 0xAA. Confirms
-    /// the repetition count test is value-agnostic.
+    /// Constant non-zero source: confirms the repetition count test is
+    /// value-agnostic.
     #[test]
     fn test_constant_nonzero_source_trips_monitor() {
-        global_reset_for_tests();
-
-        struct ConstantSource(u8);
-        impl EntropySource for ConstantSource {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    *b = self.0;
-                }
-            }
-        }
-
-        let mut rng = HealthMonitoredRng::with_source(Box::new(ConstantSource(0xAA)));
+        let mut rng = HealthMonitoredRng::with_source(Box::new(Constant(0xAA)));
         let mut buf = [0u8; 128];
         assert!(
             rng.try_fill_bytes(&mut buf).is_err(),
             "constant 0xAA source must trip SP 800-90B continuous health tests"
         );
-        assert!(global_is_error_state());
-
-        global_reset_for_tests();
     }
 
-    /// After `global_reset_for_tests`, the monitor must be usable again.
-    /// This is a guard against the reset helper drifting from production
-    /// semantics.
+    /// A tripped test monitor must not touch the process-wide one: the DRBG
+    /// aborts the process when the global monitor is latched, which used to
+    /// kill the whole parallel test run.
     #[test]
-    fn test_reset_clears_error_state() {
-        global_reset_for_tests();
-
-        struct AllZero;
-        impl EntropySource for AllZero {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    *b = 0;
-                }
-            }
-        }
-
-        let mut rng = HealthMonitoredRng::with_source(Box::new(AllZero));
+    fn test_tripped_private_monitor_leaves_global_healthy() {
+        let mut rng = HealthMonitoredRng::with_source(Box::new(Constant(0)));
         let mut buf = [0u8; 128];
-        let _ = rng.try_fill_bytes(&mut buf);
-        assert!(global_is_error_state());
-
-        global_reset_for_tests();
-        assert!(
-            !global_is_error_state(),
-            "reset_for_tests must clear the latched error state"
-        );
-
-        // And a healthy source should now work.
-        struct Pseudo(u32);
-        impl EntropySource for Pseudo {
-            fn fill(&mut self, dest: &mut [u8]) {
-                for b in dest.iter_mut() {
-                    self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-                    *b = (self.0 >> 24) as u8;
-                }
-            }
-        }
-        let mut rng = HealthMonitoredRng::with_source(Box::new(Pseudo(42)));
-        let mut buf = [0u8; 64];
-        assert!(rng.try_fill_bytes(&mut buf).is_ok());
-
-        global_reset_for_tests();
+        assert!(rng.try_fill_bytes(&mut buf).is_err());
+        assert!(!global_is_error_state());
+        assert!(global_observe(&[1, 2, 3, 4]).is_ok());
     }
 }
