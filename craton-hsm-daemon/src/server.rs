@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Request, Response, Status};
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use craton_hsm::audit::log::{AuditOperation, AuditResult};
 use craton_hsm::core::HsmCore;
@@ -165,6 +165,9 @@ pub struct HsmServiceImpl {
     /// The client that logged in on each slot. Login state is token-wide in
     /// PKCS#11, so only this client may use it.
     slot_logins: std::sync::Mutex<HashMap<CK_ULONG, ClientId>>,
+    /// Whether InitToken, which wipes every key on the token, is served over
+    /// the network at all. Off by default (`[daemon] allow_remote_init_token`).
+    pub allow_remote_init_token: bool,
 }
 
 /// Sessions one client may hold open at once, so a single client cannot use
@@ -207,6 +210,7 @@ impl HsmServiceImpl {
             started_at: Instant::now(),
             sessions: std::sync::Mutex::new(HashMap::new()),
             slot_logins: std::sync::Mutex::new(HashMap::new()),
+            allow_remote_init_token: false,
         }
     }
 
@@ -740,15 +744,16 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let mut req = request.into_inner();
+            // Wiped on every return path, early ones included.
+            let pin = Zeroizing::new(std::mem::take(&mut req.pin));
 
             // (#11-fix) Validate user_type against PKCS#11 constants before passing to core.
+            // CKU_CONTEXT_SPECIFIC is refused: the daemon has no
+            // CKA_ALWAYS_AUTHENTICATE operations to re-authenticate for.
             let user_type_ck = to_ck_ulong(req.user_type, "user_type")?;
-            if user_type_ck != CKU_USER
-                && user_type_ck != CKU_SO
-                && user_type_ck != CKU_CONTEXT_SPECIFIC
-            {
+            if user_type_ck != CKU_USER && user_type_ck != CKU_SO {
                 return Err(Status::invalid_argument(format!(
-                    "Invalid user_type {}. Expected CKU_USER (1), CKU_SO (0), or CKU_CONTEXT_SPECIFIC (2)",
+                    "Invalid user_type {}. Expected CKU_USER (1) or CKU_SO (0)",
                     req.user_type
                 )));
             }
@@ -761,35 +766,21 @@ impl HsmService for HsmServiceImpl {
             let throttle_key = ThrottleKey::new(slot_id, client_id.clone());
             self.check_login_throttle(&throttle_key)?;
 
-            // (#2) Use slot from session, not hardcoded 0
-            let token = self
-                .hsm
-                .slot_manager()
-                .get_token(slot_id)
-                .map_err(hsm_err_to_status)?;
-
             // PKCS#11 (as C_Login): SO login is not allowed while a
             // read-only session is open on the slot.
             if user_type_ck == CKU_SO && self.hsm.session_manager().has_ro_sessions(slot_id) {
-                req.pin.zeroize();
                 return Err(hsm_err_to_status(
                     craton_hsm::error::HsmError::SessionReadOnlyExists,
                 ));
             }
 
-            // (#2) PIN is now `bytes` in proto — use directly, then zeroize
-            let result = token.login(user_type_ck, &req.pin);
-
-            // Zeroize PIN material immediately after use, regardless of outcome
-            req.pin.zeroize();
+            // As C_Login: moves every session on the slot to the logged-in
+            // state and, for a user login, unlocks persisted objects.
+            let result = self.hsm.login(slot_id, user_type_ck, &pin);
+            drop(pin);
 
             match result {
                 Ok(()) => {
-                    // Move every session on this slot to the logged-in state,
-                    // as C_Login does. Without this the token is logged in
-                    // but session-level checks (e.g. InitPIN's SO check) still
-                    // see a public session.
-                    let _ = self.hsm.session_manager().login_all(slot_id, user_type_ck);
                     lock(&self.slot_logins).insert(slot_id, client_id.clone());
 
                     // (#5) Clear failed attempts on success
@@ -809,8 +800,12 @@ impl HsmService for HsmServiceImpl {
                     Ok(Response::new(LoginResponse {}))
                 }
                 Err(e) => {
-                    // (#5) Record failed attempt against (slot_id, client_id)
-                    self.record_login_failure(&throttle_key);
+                    // (#5) Record failed attempt against (slot_id, client_id).
+                    // Only a wrong PIN counts: a locked or rate-limited token
+                    // or a bad session state is not a guess.
+                    if matches!(e, craton_hsm::error::HsmError::PinIncorrect) {
+                        self.record_login_failure(&throttle_key);
+                    }
 
                     // (#18) Audit failed login — convert to status (which also logs server-side)
                     let status = hsm_err_to_status(e);
@@ -847,20 +842,11 @@ impl HsmService for HsmServiceImpl {
             // Only the client that logged in may log the token out.
             let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
 
-            // (#2) Use slot from session, not hardcoded 0
-            let token = self
-                .hsm
-                .slot_manager()
-                .get_token(slot_id)
-                .map_err(hsm_err_to_status)?;
-
-            token.logout().map_err(hsm_err_to_status)?;
-            lock(&self.slot_logins).remove(&slot_id);
-
             // As C_Logout: reset every session on this slot to the public
-            // state and zeroize any in-flight operation or find context, so
-            // nothing authenticated outlives the token-level logout.
-            self.hsm.session_manager().cancel_sessions_for_slot(slot_id);
+            // state, zeroize any in-flight operation or find context and drop
+            // the object key, so nothing authenticated outlives the logout.
+            self.hsm.logout(slot_id).map_err(hsm_err_to_status)?;
+            lock(&self.slot_logins).remove(&slot_id);
 
             // (#18) Audit logout
             self.audit(
@@ -943,6 +929,13 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let mut req = request.into_inner();
+            let so_pin = Zeroizing::new(std::mem::take(&mut req.so_pin));
+            if !self.allow_remote_init_token {
+                return Err(Status::permission_denied(
+                    "InitToken over the network is disabled; set [daemon] \
+                     allow_remote_init_token = true to permit it",
+                ));
+            }
             let slot_id = to_ck_ulong(req.slot_id, "slot_id")?;
 
             // (#21) Check brute-force throttle keyed on (slot_id, client_id)
@@ -960,7 +953,6 @@ impl HsmService for HsmServiceImpl {
             // PKCS#11 CKR_SESSION_EXISTS: a remote caller must not re-initialize
             // the token under other clients' open sessions.
             if token.session_count() > 0 {
-                req.so_pin.zeroize();
                 return Err(Status::failed_precondition(
                     "Sessions are open on this token; close them before InitToken",
                 ));
@@ -970,11 +962,9 @@ impl HsmService for HsmServiceImpl {
             let copy_len = req.label.len().min(32);
             label_bytes[..copy_len].copy_from_slice(&req.label.as_bytes()[..copy_len]);
 
-            // (#2) SO PIN is now `bytes` in proto — use directly, then zeroize
-            let result = token.init_token(&req.so_pin, &label_bytes);
-
-            // Zeroize SO PIN material immediately after use
-            req.so_pin.zeroize();
+            // As C_InitToken: also destroys every object, in memory and on disk.
+            let result = self.hsm.init_token(slot_id, &so_pin, &label_bytes);
+            drop(so_pin);
 
             match result {
                 Ok(()) => {
@@ -1000,7 +990,9 @@ impl HsmService for HsmServiceImpl {
                 }
                 Err(e) => {
                     // (#21) Record failed attempt against (slot_id, client_id)
-                    self.record_init_token_failure(&throttle_key);
+                    if matches!(e, craton_hsm::error::HsmError::PinIncorrect) {
+                        self.record_init_token_failure(&throttle_key);
+                    }
 
                     // (#18) Audit failed init attempt
                     let status = hsm_err_to_status(e);
@@ -3105,6 +3097,7 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let mut req = request.into_inner();
+            let pin = Zeroizing::new(std::mem::take(&mut req.pin));
 
             // InitPIN requires SO to be logged in — the session must exist and be authenticated
             let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
@@ -3126,18 +3119,10 @@ impl HsmService for HsmServiceImpl {
                 }
             }
 
-            let token = self
-                .hsm
-                .slot_manager()
-                .get_token(slot_id)
+            // Refused while persisted objects would lose their key.
+            self.hsm
+                .init_pin(slot_id, &pin)
                 .map_err(hsm_err_to_status)?;
-
-            let result = token.init_pin(&req.pin);
-
-            // Zeroize PIN material immediately after use, regardless of outcome
-            req.pin.zeroize();
-
-            result.map_err(hsm_err_to_status)?;
 
             self.audit(
                 req.session_handle,
@@ -3160,6 +3145,8 @@ impl HsmService for HsmServiceImpl {
         blocking(|| {
             let client_id = client_id_from_request(&request);
             let mut req = request.into_inner();
+            let old_pin = Zeroizing::new(std::mem::take(&mut req.old_pin));
+            let new_pin = Zeroizing::new(std::mem::take(&mut req.new_pin));
 
             // SetPIN requires the user (or SO) to be logged in
             let slot_id = self.require_authenticated_session(&client_id, req.session_handle)?;
@@ -3170,13 +3157,9 @@ impl HsmService for HsmServiceImpl {
                 .get_token(slot_id)
                 .map_err(hsm_err_to_status)?;
 
-            let result = token.set_pin(&req.old_pin, &req.new_pin);
-
-            // Zeroize PIN material immediately after use, regardless of outcome
-            req.old_pin.zeroize();
-            req.new_pin.zeroize();
-
-            result.map_err(hsm_err_to_status)?;
+            token
+                .set_pin(&old_pin, &new_pin)
+                .map_err(hsm_err_to_status)?;
 
             self.audit(
                 req.session_handle,
@@ -3400,6 +3383,9 @@ fn hsm_err_to_status(e: craton_hsm::error::HsmError) -> Status {
 
         HsmError::SessionClosed => Status::aborted("Session closed"),
         HsmError::StateUnsaveable => Status::failed_precondition("Operation state cannot be saved"),
+        HsmError::PersistedObjectsExist => Status::failed_precondition(
+            "The token holds persisted objects that a user PIN reset would make unreadable",
+        ),
     }
 }
 
@@ -3415,7 +3401,9 @@ mod tests {
         config.audit.enabled = false;
         config.algorithms.fips_approved_only = fips_approved_only;
         let hsm = Arc::new(HsmCore::new(&config));
-        HsmServiceImpl::new(hsm, 1024, 1024, 0, 0)
+        let mut service = HsmServiceImpl::new(hsm, 1024, 1024, 0, 0);
+        service.allow_remote_init_token = true;
+        service
     }
 
     #[tokio::test]
@@ -3619,7 +3607,9 @@ mod tests {
         ));
         config.security.pbkdf2_iterations = 1_000;
         config.algorithms.derived_keys_extractable_by_default = derived_keys_extractable_by_default;
-        HsmServiceImpl::new(Arc::new(HsmCore::new(&config)), 1024, 1024, 0, 0)
+        let mut service = HsmServiceImpl::new(Arc::new(HsmCore::new(&config)), 1024, 1024, 0, 0);
+        service.allow_remote_init_token = true;
+        service
     }
 
     async fn user_session(service: &HsmServiceImpl) -> u64 {
@@ -4116,6 +4106,50 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    }
+
+    /// Audit 2026-12 #4: a daemon re-init destroys the token's objects as
+    /// C_InitToken does, and InitToken is refused unless enabled.
+    #[tokio::test]
+    async fn init_token_wipes_objects_and_is_off_by_default() {
+        let mut service = make_derive_service(false);
+        let session = user_session(&service).await;
+        service
+            .generate_key_pair(Request::new(GenerateKeyPairRequest {
+                session_handle: session,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_EC_KEY_PAIR_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                public_template: vec![
+                    attr(CKA_EC_PARAMS, P384_OID.to_vec()),
+                    attr(CKA_TOKEN, vec![1]),
+                ],
+                private_template: vec![attr(CKA_TOKEN, vec![1])],
+            }))
+            .await
+            .expect("token key pair");
+        assert_eq!(service.hsm.object_store().objects_len(), 2);
+        service
+            .close_session(Request::new(CloseSessionRequest {
+                session_handle: session,
+            }))
+            .await
+            .expect("close");
+
+        init_token(&service).await;
+        assert_eq!(service.hsm.object_store().objects_len(), 0);
+
+        service.allow_remote_init_token = false;
+        let err = service
+            .init_token(Request::new(InitTokenRequest {
+                slot_id: 0,
+                so_pin: b"sopin123".to_vec(),
+                label: "Off".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]

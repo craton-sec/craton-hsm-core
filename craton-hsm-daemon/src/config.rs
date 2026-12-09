@@ -90,6 +90,10 @@ pub struct DaemonConfig {
     /// Default: 900 (15 minutes). Set to 0 to disable.
     #[serde(default = "default_session_idle_timeout_secs")]
     pub session_idle_timeout_secs: u64,
+    /// Serve InitToken, which destroys every key on the token, to network
+    /// clients. Default: false; initialize tokens with the admin CLI.
+    #[serde(default)]
+    pub allow_remote_init_token: bool,
 }
 
 fn default_bind() -> String {
@@ -147,6 +151,7 @@ impl Default for DaemonConfig {
             request_timeout_secs: default_request_timeout_secs(),
             crl_refresh_secs: default_crl_refresh_secs(),
             session_idle_timeout_secs: default_session_idle_timeout_secs(),
+            allow_remote_init_token: false,
         }
     }
 }

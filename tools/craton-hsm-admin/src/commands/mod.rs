@@ -33,18 +33,13 @@ pub fn unlock_store(
             "[token] persist_objects is off, so the admin CLI cannot reach token objects.".into(),
         );
     }
-    let token = hsm
-        .slot_manager()
-        .get_token(0)
-        .map_err(|_| "Failed to access token.")?;
-    let omk = token
-        .unwrap_object_key(user_pin)
-        .ok_or("Cannot unlock the object store: wrong User PIN or no User PIN set.")?;
-    hsm.object_store().set_persist_key(*omk);
-    hsm.object_store()
-        .load_from_store()
-        .map_err(|e| format!("Failed to load persisted objects: {:?}", e))?;
-    Ok(())
+    match hsm.unlock_object_store(0, user_pin) {
+        Ok(_) => Ok(()),
+        Err(craton_hsm::error::HsmError::UserPinNotInitialized) => {
+            Err("Cannot unlock the object store: wrong User PIN or no User PIN set.".into())
+        }
+        Err(e) => Err(format!("Failed to load persisted objects: {:?}", e).into()),
+    }
 }
 
 /// Prompt for the user PIN and unlock the object store with it.

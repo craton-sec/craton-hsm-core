@@ -128,13 +128,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize HsmCore with the very backend the KATs just validated.
     let hsm = Arc::new(HsmCore::new_with_backend(&hsm_config, backend));
 
-    let service = Arc::new(server::HsmServiceImpl::new(
+    let mut service = server::HsmServiceImpl::new(
         hsm,
         full_config.daemon.max_random_length,
         full_config.daemon.max_digest_length,
         full_config.daemon.max_login_attempts,
         full_config.daemon.login_cooldown_secs,
-    ));
+    );
+    service.allow_remote_init_token = full_config.daemon.allow_remote_init_token;
+    let service = Arc::new(service);
     spawn_idle_session_sweep(
         service.clone(),
         Duration::from_secs(full_config.daemon.session_idle_timeout_secs),

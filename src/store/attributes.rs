@@ -582,6 +582,14 @@ impl ObjectStore {
         self.persist_store.is_some()
     }
 
+    /// Whether the persistent store holds any object records.
+    pub fn has_persisted_objects(&self) -> HsmResult<bool> {
+        match &self.persist_store {
+            Some(store) => Ok(!store.list_keys()?.is_empty()),
+            None => Ok(false),
+        }
+    }
+
     /// Find objects matching a template, scoped to a specific slot.
     ///
     /// Always iterates *all* objects and performs a full template match on
