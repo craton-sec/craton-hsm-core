@@ -72,6 +72,12 @@ pub struct TokenStateData {
     /// — is the actual object-encryption key, so a PIN change only re-wraps
     /// this blob and never requires re-encrypting stored objects.
     pub object_master_key_wrapped_hex: Option<String>,
+    /// PBKDF2 iteration count the PIN hashes and the object-key KEK were
+    /// derived with. Stored so a config change, or a debug/release switch,
+    /// cannot make every correct PIN fail. `None` in files written before
+    /// this field existed: those use the configured count.
+    #[serde(default)]
+    pub pbkdf2_iterations: Option<u32>,
 }
 
 /// Decoded, in-memory form of [`TokenStateData`] handed back to `Token` on
@@ -84,6 +90,7 @@ pub struct RestoredTokenState {
     pub user_pin_hash: Option<Zeroizing<Vec<u8>>>,
     pub object_key_salt: Option<Vec<u8>>,
     pub object_master_key_wrapped: Option<Vec<u8>>,
+    pub pbkdf2_iterations: Option<u32>,
 }
 
 impl RestoredTokenState {
@@ -99,6 +106,7 @@ impl RestoredTokenState {
             user_pin_hash: None,
             object_key_salt: None,
             object_master_key_wrapped: None,
+            pbkdf2_iterations: None,
         }
     }
 }
@@ -198,6 +206,7 @@ impl TokenStateStore {
             user_pin_hash,
             object_key_salt,
             object_master_key_wrapped,
+            pbkdf2_iterations: data.pbkdf2_iterations.filter(|&n| n > 0),
         })
     }
 
@@ -332,6 +341,7 @@ mod tests {
                 user_pin_hash_hex: Some(hex::encode(&user_hash)),
                 object_key_salt_hex: Some(hex::encode(&salt)),
                 object_master_key_wrapped_hex: Some(hex::encode(&wrapped)),
+                pbkdf2_iterations: Some(7),
             })
             .expect("save must succeed");
 
@@ -343,6 +353,7 @@ mod tests {
         assert_eq!(restored.user_pin_hash.as_deref(), Some(&user_hash));
         assert_eq!(restored.object_key_salt, Some(salt));
         assert_eq!(restored.object_master_key_wrapped, Some(wrapped));
+        assert_eq!(restored.pbkdf2_iterations, Some(7));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -360,6 +371,7 @@ mod tests {
                 user_pin_hash_hex: None,
                 object_key_salt_hex: None,
                 object_master_key_wrapped_hex: None,
+                pbkdf2_iterations: None,
             })
             .expect("save");
         let restored = store.load().expect("load");

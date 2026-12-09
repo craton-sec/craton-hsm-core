@@ -16,8 +16,26 @@ pub fn init(config_path: &str, label: &str) -> CliResult {
         .get_token(0)
         .map_err(|_| "Failed to access token.")?;
 
-    // Prompt for SO PIN (zeroized on drop)
-    let so_pin = Zeroizing::new(rpassword::prompt_password("Enter new SO PIN: ")?);
+    if token.is_initialized() {
+        eprintln!(
+            "The token is already initialized. Re-initializing destroys every key on it              and clears the User PIN."
+        );
+        eprint!("Type WIPE to continue: ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !confirms_wipe(&answer) {
+            return Err("Re-initialization cancelled.".into());
+        }
+    }
+
+    // Prompt for SO PIN (zeroized on drop). On an initialized token this
+    // must be the current SO PIN, which the core checks before wiping.
+    let prompt = if token.is_initialized() {
+        "Enter current SO PIN: "
+    } else {
+        "Enter new SO PIN: "
+    };
+    let so_pin = Zeroizing::new(rpassword::prompt_password(prompt)?);
     let so_pin_confirm = Zeroizing::new(rpassword::prompt_password("Confirm SO PIN: ")?);
     if *so_pin != *so_pin_confirm {
         return Err("SO PINs do not match.".into());
@@ -37,13 +55,18 @@ pub fn init(config_path: &str, label: &str) -> CliResult {
     let copy_len = label.len().min(32);
     label_bytes[..copy_len].copy_from_slice(&label.as_bytes()[..copy_len]);
 
-    token
-        .init_token(so_pin.as_bytes(), &label_bytes)
+    // Also destroys every object, in memory and on disk, as C_InitToken does.
+    hsm.init_token(0, so_pin.as_bytes(), &label_bytes)
         .map_err(|_| "Token initialization failed.")?;
 
     println!("Token initialized successfully.");
     println!("  Label: {}", label);
     Ok(())
+}
+
+/// The typed confirmation a re-initialization needs.
+fn confirms_wipe(answer: &str) -> bool {
+    answer.trim() == "WIPE"
 }
 
 /// Display token information.
@@ -140,4 +163,29 @@ pub fn status(config_path: &str, json: bool) -> CliResult {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirms_wipe;
+
+    #[test]
+    fn only_wipe_confirms_reinit() {
+        assert!(confirms_wipe(
+            "WIPE
+"
+        ));
+        assert!(!confirms_wipe(
+            "
+"
+        ));
+        assert!(!confirms_wipe(
+            "yes
+"
+        ));
+        assert!(!confirms_wipe(
+            "wipe
+"
+        ));
+    }
 }

@@ -274,3 +274,86 @@ fn unreadable_state_file_does_not_allow_takeover() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Audit 2026-12 #2: the PBKDF2 work factor is saved with the token, so
+/// changing `pbkdf2_iterations` (or switching debug/release builds) must not
+/// make a correct PIN fail or the object key unreadable.
+#[test]
+fn changed_iteration_count_keeps_pins_and_object_key() {
+    let (mut config, dir) = config_in_tempdir("iters");
+    let label = padded_label(b"Iters");
+    {
+        let token = Token::new_with_config_for_slot(Some(&config), 0);
+        token.init_token(b"SoPin123", &label).expect("init_token");
+        token.login(CKU_SO, b"SoPin123").expect("SO login");
+        token.init_pin(b"UserPin1").expect("init_pin");
+        token.logout().expect("logout");
+    }
+
+    config.security.pbkdf2_iterations = 3;
+    let token = Token::new_with_config_for_slot(Some(&config), 0);
+    token
+        .login(CKU_USER, b"UserPin1")
+        .expect("user PIN must still verify under a new configured count");
+    assert!(
+        token.unwrap_object_key(b"UserPin1").is_some(),
+        "object master key must still unwrap"
+    );
+    token.logout().expect("logout");
+    token
+        .login(CKU_SO, b"SoPin123")
+        .expect("SO PIN must still verify under a new configured count");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Audit 2026-12 #1: an SO reset of the user PIN cannot re-wrap the object
+/// master key, so it is refused while persisted objects exist, and on an
+/// empty store it leaves a key the new PIN can unlock.
+#[test]
+fn user_pin_reset_cannot_orphan_persisted_objects() {
+    use craton_hsm::core::HsmCore;
+    use craton_hsm::error::HsmError;
+    use craton_hsm::pkcs11_abi::constants::{CKA_CLASS, CKA_TOKEN, CKA_VALUE, CKO_SECRET_KEY};
+
+    let (mut config, dir) = config_in_tempdir("pinreset");
+    config.audit.enabled = false;
+    let hsm = HsmCore::try_new(&config).expect("core");
+    hsm.init_token(0, b"SoPin123", &padded_label(b"Reset"))
+        .expect("init_token");
+    hsm.login(0, CKU_SO, b"SoPin123").expect("SO login");
+    hsm.init_pin(0, b"UserPin1").expect("first init_pin");
+    // No objects yet: a reset is allowed and the new PIN unlocks the store.
+    hsm.init_pin(0, b"UserPin2")
+        .expect("reset on an empty store");
+    hsm.logout(0).expect("logout");
+    hsm.login(0, CKU_USER, b"UserPin2").expect("user login");
+    hsm.unlock_object_store(0, b"UserPin2")
+        .expect("new PIN must unlock the object store");
+
+    hsm.object_store()
+        .create_object(&[
+            (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
+            (CKA_TOKEN, vec![1u8]),
+            (CKA_VALUE, vec![0xAB; 32]),
+        ])
+        .expect("create token object");
+    hsm.logout(0).expect("logout");
+
+    hsm.login(0, CKU_SO, b"SoPin123").expect("SO login");
+    assert!(matches!(
+        hsm.init_pin(0, b"UserPin3"),
+        Err(HsmError::PersistedObjectsExist)
+    ));
+    hsm.logout(0).expect("logout");
+    hsm.login(0, CKU_USER, b"UserPin2")
+        .expect("refused reset must keep the old PIN");
+    assert_eq!(
+        hsm.unlock_object_store(0, b"UserPin2").expect("unlock"),
+        0,
+        "the object is already loaded; unlock must still succeed"
+    );
+
+    drop(hsm);
+    let _ = std::fs::remove_dir_all(&dir);
+}

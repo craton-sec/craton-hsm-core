@@ -119,6 +119,10 @@ pub enum HsmError {
     SessionClosed,
     #[error("state unsaveable")]
     StateUnsaveable,
+    /// The token holds persisted objects that the operation would make
+    /// unreadable (an SO reset of the user PIN cannot re-wrap their key).
+    #[error("persisted token objects would become unreadable")]
+    PersistedObjectsExist,
 }
 
 impl From<HsmError> for CK_RV {
@@ -185,6 +189,7 @@ impl From<HsmError> for CK_RV {
             HsmError::ConfigError(_) => CKR_GENERAL_ERROR,
             HsmError::AuditChainBroken(_) => CKR_GENERAL_ERROR,
             HsmError::SessionClosed => CKR_SESSION_CLOSED,
+            HsmError::PersistedObjectsExist => CKR_FUNCTION_FAILED,
         }
     }
 }

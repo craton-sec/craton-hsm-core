@@ -13,6 +13,9 @@ use crate::crypto::metrics::MetricsCollector;
 use crate::crypto::rate_limit::RateLimiter;
 #[cfg(feature = "rustcrypto-backend")]
 use crate::crypto::rustcrypto_backend::RustCryptoBackend;
+use crate::error::{HsmError, HsmResult};
+use crate::pkcs11_abi::constants::CKU_USER;
+use crate::pkcs11_abi::types::{CK_SLOT_ID, CK_ULONG};
 use crate::session::manager::SessionManager;
 use crate::store::attributes::ObjectStore;
 use crate::store::encrypted_store::EncryptedStore;
@@ -365,5 +368,89 @@ impl HsmCore {
     /// `CKR_DEVICE_ERROR` / `CKR_GENERAL_ERROR` to the PKCS#11 client.
     pub fn entropy_health_error_state(&self) -> bool {
         crate::crypto::entropy_health::global_is_error_state()
+    }
+
+    // ========================================================================
+    // Token lifecycle shared by C_InitToken/C_InitPIN/C_Login/C_Logout, the
+    // daemon and the admin CLI, so every front end wipes and unlocks alike.
+    // ========================================================================
+
+    /// Initialize (or re-initialize) a token: check the SO PIN, then close the
+    /// slot's sessions, destroy every object (memory and disk) and drop the
+    /// object-encryption key and per-key crypto state.
+    pub fn init_token(
+        &self,
+        slot_id: CK_SLOT_ID,
+        so_pin: &[u8],
+        label: &[u8; 32],
+    ) -> HsmResult<()> {
+        let token = self.slot_manager.get_token(slot_id)?;
+        // Checks the SO PIN before touching anything: a rejected call must
+        // not close sessions or destroy objects.
+        token.init_token(so_pin, label)?;
+        self.session_manager.close_all_sessions(slot_id, &token);
+        self.object_store.clear();
+        self.object_store.clear_persist_key();
+        crate::crypto::encrypt::force_reset_all_counters();
+        crate::crypto::sign::clear_for_slot(slot_id as u64);
+        Ok(())
+    }
+
+    /// Set the user PIN as the SO. Refused while persisted objects exist:
+    /// their key is wrapped under the old user PIN, which the SO does not
+    /// know, so a reset would make every one of them unreadable.
+    pub fn init_pin(&self, slot_id: CK_SLOT_ID, pin: &[u8]) -> HsmResult<()> {
+        let token = self.slot_manager.get_token(slot_id)?;
+        // No race: creating token objects needs a user login, and the SO
+        // login that init_pin requires excludes one.
+        if token.has_object_master_key() && self.object_store.has_persisted_objects()? {
+            tracing::error!(
+                "user PIN reset refused: persisted objects would become unreadable; \
+                 re-initialize the token to discard them"
+            );
+            return Err(HsmError::PersistedObjectsExist);
+        }
+        token.init_pin(pin)
+    }
+
+    /// Log in to a token and move every session on its slot to that state.
+    /// A user login with object persistence on also unlocks and loads the
+    /// persisted objects.
+    pub fn login(&self, slot_id: CK_SLOT_ID, user_type: CK_ULONG, pin: &[u8]) -> HsmResult<()> {
+        let token = self.slot_manager.get_token(slot_id)?;
+        token.login(user_type, pin)?;
+        if let Err(e) = self.session_manager.login_all(slot_id, user_type) {
+            // login_all rolled its sessions back; keep the token in step.
+            let _ = token.logout();
+            return Err(e);
+        }
+        if self.persist_objects && user_type == CKU_USER {
+            if let Err(e) = self.unlock_object_store(slot_id, pin) {
+                // The login itself stands; token objects simply stay locked.
+                tracing::error!("persisted objects unavailable after login: {:?}", e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Unwrap the object master key with the user PIN, install it and load
+    /// the persisted objects. Returns how many objects were loaded.
+    pub fn unlock_object_store(&self, slot_id: CK_SLOT_ID, user_pin: &[u8]) -> HsmResult<usize> {
+        let token = self.slot_manager.get_token(slot_id)?;
+        let omk = token
+            .unwrap_object_key(user_pin)
+            .ok_or(HsmError::UserPinNotInitialized)?;
+        self.object_store.set_persist_key(*omk);
+        self.object_store.load_from_store()
+    }
+
+    /// Log out of a token: reset every session on the slot and drop the
+    /// object-encryption key so it does not outlive the login.
+    pub fn logout(&self, slot_id: CK_SLOT_ID) -> HsmResult<()> {
+        let token = self.slot_manager.get_token(slot_id)?;
+        token.logout()?;
+        self.session_manager.cancel_sessions_for_slot(slot_id);
+        self.object_store.clear_persist_key();
+        Ok(())
     }
 }

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use parking_lot::{Mutex, RwLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -119,8 +119,12 @@ pub struct Token {
     pin_min_len: usize,
     pin_max_len: usize,
     max_failed_logins: u32,
-    /// PBKDF2 iteration count from config (threaded to hash/verify helpers).
-    pbkdf2_iterations: u32,
+    /// PBKDF2 iteration count this token's PIN hashes and object-key KEK use.
+    /// Restored from the token state file; set from config only when the
+    /// token is (re)initialized, so a config change never breaks a PIN.
+    pbkdf2_iterations: AtomicU32,
+    /// Configured iteration count, adopted at the next `init_token`.
+    config_pbkdf2_iterations: u32,
     /// Optional persistent store for lockout counters. When present, lockout
     /// state survives process restarts, preventing brute-force reset via crash.
     lockout_store: Option<LockoutStore>,
@@ -223,6 +227,7 @@ impl Token {
         let mut user_pin_hash = None;
         let mut object_key_salt = None;
         let mut object_master_key_wrapped = None;
+        let mut token_iterations = pbkdf2_iterations;
         if let Some(ref store) = token_state_store {
             if let Some(restored) = store.load() {
                 auth_state.initialized = restored.initialized;
@@ -234,6 +239,7 @@ impl Token {
                 user_pin_hash = restored.user_pin_hash;
                 object_key_salt = restored.object_key_salt;
                 object_master_key_wrapped = restored.object_master_key_wrapped;
+                token_iterations = restored.pbkdf2_iterations.unwrap_or(pbkdf2_iterations);
             }
         }
 
@@ -249,7 +255,8 @@ impl Token {
             pin_min_len,
             pin_max_len,
             max_failed_logins,
-            pbkdf2_iterations,
+            pbkdf2_iterations: AtomicU32::new(token_iterations),
+            config_pbkdf2_iterations: pbkdf2_iterations,
             lockout_store,
             token_state_store,
             object_key_salt: RwLock::new(object_key_salt),
@@ -301,6 +308,7 @@ impl Token {
             user_pin_hash_hex,
             object_key_salt_hex,
             object_master_key_wrapped_hex,
+            pbkdf2_iterations: Some(self.iterations()),
         };
         if let Err(e) = store.save(&data) {
             tracing::error!(
@@ -326,7 +334,7 @@ impl Token {
     ) -> Option<Zeroizing<[u8; OBJECT_MASTER_KEY_LEN]>> {
         let salt = self.object_key_salt.read().clone()?;
         let wrapped = self.object_master_key_wrapped.read().clone()?;
-        let (kek, _) = derive_key_from_pin(user_pin, Some(&salt), Some(self.pbkdf2_iterations));
+        let (kek, _) = derive_key_from_pin(user_pin, Some(&salt), Some(self.iterations()));
         match unwrap_key(&kek, &wrapped) {
             Ok(omk) => Some(omk),
             Err(e) => {
@@ -334,6 +342,11 @@ impl Token {
                 None
             }
         }
+    }
+
+    /// Whether an object master key is provisioned for this token.
+    pub fn has_object_master_key(&self) -> bool {
+        self.object_master_key_wrapped.read().is_some()
     }
 
     /// Persist the current lockout counters to disk (if a store is configured).
@@ -363,8 +376,12 @@ impl Token {
         }
     }
 
+    fn iterations(&self) -> u32 {
+        self.pbkdf2_iterations.load(Ordering::Relaxed)
+    }
+
     fn hash_pin(&self, pin: &[u8]) -> Zeroizing<Vec<u8>> {
-        hash_pin_pbkdf2(pin, Some(self.pbkdf2_iterations))
+        hash_pin_pbkdf2(pin, Some(self.iterations()))
     }
 
     /// Generate a fresh random salt for object-store KEK derivation.
@@ -397,7 +414,7 @@ impl Token {
     fn provision_object_key(&self, user_pin: &[u8]) -> HsmResult<()> {
         let salt = Self::generate_object_key_salt()?;
         let omk = Self::generate_object_master_key()?;
-        let (kek, _) = derive_key_from_pin(user_pin, Some(&salt), Some(self.pbkdf2_iterations));
+        let (kek, _) = derive_key_from_pin(user_pin, Some(&salt), Some(self.iterations()));
         let wrapped = wrap_key(&kek, &omk)?;
         *self.object_key_salt.write() = Some(salt);
         *self.object_master_key_wrapped.write() = Some(wrapped);
@@ -419,16 +436,16 @@ impl Token {
             Some(w) => w,
             None => return Ok(()),
         };
-        let (old_kek, _) = derive_key_from_pin(old_pin, Some(&salt), Some(self.pbkdf2_iterations));
+        let (old_kek, _) = derive_key_from_pin(old_pin, Some(&salt), Some(self.iterations()));
         let omk = unwrap_key(&old_kek, &wrapped)?;
-        let (new_kek, _) = derive_key_from_pin(new_pin, Some(&salt), Some(self.pbkdf2_iterations));
+        let (new_kek, _) = derive_key_from_pin(new_pin, Some(&salt), Some(self.iterations()));
         let rewrapped = wrap_key(&new_kek, &omk)?;
         *self.object_master_key_wrapped.write() = Some(rewrapped);
         Ok(())
     }
 
     fn verify_pin(&self, stored_hash: &[u8], provided_pin: &[u8]) -> bool {
-        verify_pin_pbkdf2(stored_hash, provided_pin, Some(self.pbkdf2_iterations))
+        verify_pin_pbkdf2(stored_hash, provided_pin, Some(self.iterations()))
     }
 
     fn validate_pin(&self, pin: &[u8]) -> HsmResult<()> {
@@ -661,6 +678,10 @@ impl Token {
             drop(hash_guard);
         }
 
+        // A fresh token adopts the configured work factor; every hash and the
+        // object key below are re-derived, so nothing old needs the old count.
+        self.pbkdf2_iterations
+            .store(self.config_pbkdf2_iterations, Ordering::Relaxed);
         let hash = self.hash_pin(so_pin);
         *self.so_pin_hash.write() = Some(hash);
         *self.label.write() = *label;
@@ -702,24 +723,21 @@ impl Token {
 
         let hash = self.hash_pin(pin);
         *self.user_pin_hash.write() = Some(hash);
-        // Provision object persistence material on first user-PIN init: a
-        // stable KEK-derivation salt and a random object master key (OMK)
-        // wrapped with the PIN-derived KEK. The OMK is the real
-        // object-encryption key, so later PIN changes only re-wrap it (see
-        // `set_pin`) — stored objects never need re-encryption. Only done when
-        // persistence state is tracked (token_state_store present) and not
-        // already provisioned. Failure is non-fatal for PIN init: object
-        // persistence simply stays unavailable until it can be provisioned.
-        if self.token_state_store.is_some() && self.object_key_salt.read().is_none() {
-            match self.provision_object_key(pin) {
-                Ok(()) => {}
-                Err(e) => {
-                    tracing::error!(
-                        "failed to provision object master key: {:?} — object persistence \
-                         will be unavailable for this token",
-                        e
-                    );
-                }
+        // Provision a fresh object master key (OMK) wrapped under the new PIN.
+        // The SO does not know the old PIN, so an existing OMK cannot be
+        // re-wrapped: `HsmCore::init_pin` refuses a reset while persisted
+        // objects still need it. Later PIN changes only re-wrap the OMK (see
+        // `set_pin`). Failure is non-fatal for PIN init: object persistence
+        // stays unavailable until the PIN is set again.
+        if self.token_state_store.is_some() {
+            if let Err(e) = self.provision_object_key(pin) {
+                *self.object_key_salt.write() = None;
+                *self.object_master_key_wrapped.write() = None;
+                tracing::error!(
+                    "failed to provision object master key: {:?} — object persistence \
+                     will be unavailable for this token",
+                    e
+                );
             }
         }
         auth.user_pin_initialized = true;

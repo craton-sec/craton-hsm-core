@@ -202,10 +202,15 @@ pub fn reset(config_path: &str) -> CliResult {
         return Err(reason.into());
     }
 
-    // SO initializes user PIN (reset)
-    token.init_pin(new_pin.as_bytes()).map_err(|_| {
-        token.logout().ok();
-        "PIN reset failed."
+    // SO initializes user PIN (reset). Refused while persisted objects
+    // exist: their key is wrapped under the old PIN, which the SO lacks.
+    let result = hsm.init_pin(0, new_pin.as_bytes());
+    token.logout().ok();
+    result.map_err(|e| match e {
+        craton_hsm::error::HsmError::PersistedObjectsExist => {
+            "PIN reset refused: the token holds persisted objects that only the old              User PIN can unlock. Change the PIN with 'pin change' using the old PIN,              or re-initialize the token with 'token init' to discard them."
+        }
+        _ => "PIN reset failed.",
     })?;
 
     token.logout().ok();
