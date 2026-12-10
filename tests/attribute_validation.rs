@@ -78,9 +78,9 @@ fn test_private_object_invisible_without_login() {
         (CKA_CLASS, ck_ulong_bytes(CKO_SECRET_KEY)),
         (CKA_PRIVATE, vec![CK_TRUE]),
     ];
-    let handle = store.create_object(&template).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
 
-    let found = store.find_objects(&[], false); // not logged in
+    let found = store.find_objects(&[], false, 0); // not logged in
     assert!(
         !found.contains(&handle),
         "Private object should not be found without login"
@@ -94,9 +94,9 @@ fn test_private_object_visible_with_login() {
         (CKA_CLASS, ck_ulong_bytes(CKO_SECRET_KEY)),
         (CKA_PRIVATE, vec![CK_TRUE]),
     ];
-    let handle = store.create_object(&template).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
 
-    let found = store.find_objects(&[], true); // logged in
+    let found = store.find_objects(&[], true, 0); // logged in
     assert!(
         found.contains(&handle),
         "Private object should be found when logged in"
@@ -110,10 +110,10 @@ fn test_public_object_always_visible() {
         (CKA_CLASS, ck_ulong_bytes(CKO_SECRET_KEY)),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let handle = store.create_object(&template).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
 
-    let found_no_login = store.find_objects(&[], false);
-    let found_with_login = store.find_objects(&[], true);
+    let found_no_login = store.find_objects(&[], false, 0);
+    let found_with_login = store.find_objects(&[], true, 0);
     assert!(found_no_login.contains(&handle));
     assert!(found_with_login.contains(&handle));
 }
@@ -126,7 +126,7 @@ fn test_public_object_always_visible() {
 fn test_create_object_without_class_fails() {
     let store = ObjectStore::new();
     let template = vec![(CKA_LABEL, b"no-class".to_vec())];
-    let err = store.create_object(&template).unwrap_err();
+    let err = store.create_object(0, 0, &template).unwrap_err();
     assert!(matches!(err, HsmError::TemplateIncomplete));
 }
 
@@ -137,8 +137,8 @@ fn test_create_object_with_class_succeeds() {
         (CKA_CLASS, ck_ulong_bytes(CKO_DATA)),
         (CKA_LABEL, b"test-data".to_vec()),
     ];
-    let handle = store.create_object(&template).unwrap();
-    let obj = store.get_object(handle).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
+    let obj = store.get_object(0, handle).unwrap();
     let obj = obj.read();
     assert_eq!(obj.class, CKO_DATA);
     assert_eq!(obj.label, b"test-data");
@@ -161,11 +161,11 @@ fn test_find_by_label_exact_match() {
         (CKA_LABEL, b"beta".to_vec()),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let h1 = store.create_object(&template1).unwrap();
-    let _h2 = store.create_object(&template2).unwrap();
+    let h1 = store.create_object(0, 0, &template1).unwrap();
+    let _h2 = store.create_object(0, 0, &template2).unwrap();
 
     let search = vec![(CKA_LABEL, b"alpha".to_vec())];
-    let found = store.find_objects(&search, true);
+    let found = store.find_objects(&search, true, 0);
     assert!(found.contains(&h1));
     assert_eq!(found.len(), 1);
 }
@@ -178,10 +178,10 @@ fn test_find_by_label_no_match() {
         (CKA_LABEL, b"exists".to_vec()),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let _h = store.create_object(&template).unwrap();
+    let _h = store.create_object(0, 0, &template).unwrap();
 
     let search = vec![(CKA_LABEL, b"nonexistent".to_vec())];
-    let found = store.find_objects(&search, true);
+    let found = store.find_objects(&search, true, 0);
     assert!(found.is_empty());
 }
 
@@ -196,11 +196,11 @@ fn test_find_by_class() {
         (CKA_CLASS, ck_ulong_bytes(CKO_DATA)),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let h1 = store.create_object(&t1).unwrap();
-    let _h2 = store.create_object(&t2).unwrap();
+    let h1 = store.create_object(0, 0, &t1).unwrap();
+    let _h2 = store.create_object(0, 0, &t2).unwrap();
 
     let search = vec![(CKA_CLASS, ck_ulong_bytes(CKO_SECRET_KEY))];
-    let found = store.find_objects(&search, true);
+    let found = store.find_objects(&search, true, 0);
     assert!(found.contains(&h1));
     assert_eq!(found.len(), 1);
 }
@@ -218,11 +218,11 @@ fn test_find_by_key_type() {
         (CKA_KEY_TYPE, ck_ulong_bytes(0x00000010)),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let h1 = store.create_object(&t1).unwrap();
-    let _h2 = store.create_object(&t2).unwrap();
+    let h1 = store.create_object(0, 0, &t1).unwrap();
+    let _h2 = store.create_object(0, 0, &t2).unwrap();
 
     let search = vec![(CKA_KEY_TYPE, ck_ulong_bytes(CKK_AES))];
-    let found = store.find_objects(&search, true);
+    let found = store.find_objects(&search, true, 0);
     assert!(found.contains(&h1));
     assert_eq!(found.len(), 1);
 }
@@ -238,10 +238,10 @@ fn test_find_empty_template_returns_all_public() {
         (CKA_CLASS, ck_ulong_bytes(CKO_DATA)),
         (CKA_PRIVATE, vec![CK_FALSE]),
     ];
-    let h1 = store.create_object(&t1).unwrap();
-    let h2 = store.create_object(&t2).unwrap();
+    let h1 = store.create_object(0, 0, &t1).unwrap();
+    let h2 = store.create_object(0, 0, &t2).unwrap();
 
-    let found = store.find_objects(&[], false);
+    let found = store.find_objects(&[], false, 0);
     assert!(found.contains(&h1));
     assert!(found.contains(&h2));
 }
@@ -254,23 +254,23 @@ fn test_find_empty_template_returns_all_public() {
 fn test_destroy_valid_handle() {
     let store = ObjectStore::new();
     let template = vec![(CKA_CLASS, ck_ulong_bytes(CKO_DATA))];
-    let handle = store.create_object(&template).unwrap();
-    store.destroy_object(handle).unwrap();
-    let err = store.get_object(handle).unwrap_err();
+    let handle = store.create_object(0, 0, &template).unwrap();
+    store.destroy_object(0, handle).unwrap();
+    let err = store.get_object(0, handle).unwrap_err();
     assert!(matches!(err, HsmError::ObjectHandleInvalid));
 }
 
 #[test]
 fn test_destroy_invalid_handle() {
     let store = ObjectStore::new();
-    let err = store.destroy_object(999999).unwrap_err();
+    let err = store.destroy_object(0, 999999).unwrap_err();
     assert!(matches!(err, HsmError::ObjectHandleInvalid));
 }
 
 #[test]
 fn test_get_object_invalid_handle() {
     let store = ObjectStore::new();
-    let err = store.get_object(999999).unwrap_err();
+    let err = store.get_object(0, 999999).unwrap_err();
     assert!(matches!(err, HsmError::ObjectHandleInvalid));
 }
 
@@ -282,14 +282,14 @@ fn test_get_object_invalid_handle() {
 fn test_object_size_increases_with_key_material() {
     let store = ObjectStore::new();
     let t1 = vec![(CKA_CLASS, ck_ulong_bytes(CKO_DATA))];
-    let h1 = store.create_object(&t1).unwrap();
-    let size_no_key = store.get_object_size(h1).unwrap();
+    let h1 = store.create_object(0, 0, &t1).unwrap();
+    let size_no_key = store.get_object_size(0, h1).unwrap();
 
     // Insert an object with key material
     let mut obj = StoredObject::new(store.next_handle().unwrap(), CKO_SECRET_KEY);
     obj.key_material = Some(RawKeyMaterial::new(vec![0xAA; 256]));
-    let h2 = store.insert_object(obj).unwrap();
-    let size_with_key = store.get_object_size(h2).unwrap();
+    let h2 = store.insert_object(0, 0, obj).unwrap();
+    let size_with_key = store.get_object_size(0, h2).unwrap();
 
     assert!(size_with_key > size_no_key);
 }

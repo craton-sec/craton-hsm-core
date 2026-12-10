@@ -212,19 +212,6 @@ fn err_to_rv(e: HsmError) -> CK_RV {
 /// Best-effort recovery of a stored key's size in bits, used by the FIPS
 /// approved-services key-size enforcement.  Returns None when the object's
 /// size is not encoded in a directly usable form (e.g. raw EC private keys).
-/// Record the creating session on an object inserted by `C_*` so that a
-/// session object dies with its session (PKCS#11 §5.6.2).
-fn set_creator_session(hsm: &HsmCore, handle: CK_OBJECT_HANDLE, session: CK_SESSION_HANDLE) {
-    if let Ok(obj) = hsm.object_store.get_object(handle) {
-        obj.write().session_handle = Some(session);
-    }
-}
-
-/// PKCS#11 §5.6.2 / §5.6.3: destroy the session objects of every closed session.
-fn destroy_closed_session_objects(hsm: &HsmCore) {
-    hsm.object_store
-        .destroy_session_objects(|h| !hsm.session_manager.is_open(h));
-}
 
 /// PKCS#11 §4.10: an operation on a CKA_ALWAYS_AUTHENTICATE key needs a
 /// C_Login(CKU_CONTEXT_SPECIFIC) after its *Init. Without it, end the matching
@@ -241,7 +228,7 @@ fn enforce_context_login(
     for slot in [&mut sess.active_operation, &mut sess.active_sign_verify] {
         if slot
             .as_ref()
-            .is_some_and(|op| is_kind(op) && op_needs_context_login(hsm, op))
+            .is_some_and(|op| is_kind(op) && op_needs_context_login(hsm, sess.slot_id, op))
         {
             *slot = None;
             denied = true;
@@ -255,7 +242,7 @@ fn enforce_context_login(
 }
 
 /// Whether `op` uses a key with CKA_ALWAYS_AUTHENTICATE set.
-fn op_needs_context_login(hsm: &HsmCore, op: &ActiveOperation) -> bool {
+fn op_needs_context_login(hsm: &HsmCore, slot_id: CK_SLOT_ID, op: &ActiveOperation) -> bool {
     let (key, cached) = match op {
         ActiveOperation::Sign {
             key_handle,
@@ -279,7 +266,7 @@ fn op_needs_context_login(hsm: &HsmCore, op: &ActiveOperation) -> bool {
         // Restored by C_SetOperationState: look the key up.
         None => hsm
             .object_store
-            .get_object(key)
+            .get_object(slot_id, key)
             .is_ok_and(|obj| obj.read().always_authenticate()),
     }
 }
@@ -516,6 +503,7 @@ fn resolve_pqc_keypair_gen_mechanism(
 /// SAFETY: caller must ensure `p_mechanism` is a valid, non-null pointer.
 fn resolve_pqc_sign_mechanism(
     hsm: &HsmCore,
+    slot_id: CK_SLOT_ID,
     p_mechanism: CK_MECHANISM_PTR,
     key: CK_OBJECT_HANDLE,
 ) -> Result<CK_MECHANISM_TYPE, CK_RV> {
@@ -542,7 +530,7 @@ fn resolve_pqc_sign_mechanism(
     }
     let obj = hsm
         .object_store
-        .get_object(key)
+        .get_object(slot_id, key)
         .map_err(|_| CKR_KEY_HANDLE_INVALID)?;
     let obj = obj.read();
     if obj.key_type != Some(expected_key_type) {
@@ -1331,7 +1319,7 @@ pub extern "C" fn C_CloseSession(session: CK_SESSION_HANDLE) -> CK_RV {
 
         match hsm.session_manager.close_session(session, &token) {
             Ok(()) => {
-                destroy_closed_session_objects(&hsm);
+                hsm.destroy_closed_session_objects();
                 CKR_OK
             }
             Err(e) => err_to_rv(e),
@@ -1354,7 +1342,7 @@ pub extern "C" fn C_CloseAllSessions(slot_id: CK_SLOT_ID) -> CK_RV {
         };
 
         hsm.session_manager.close_all_sessions(slot_id, &token);
-        destroy_closed_session_objects(&hsm);
+        hsm.destroy_closed_session_objects();
         CKR_OK
     })
     .unwrap_or(CKR_GENERAL_ERROR)
@@ -1433,7 +1421,7 @@ pub extern "C" fn C_Login(
             let pending = [&s.active_operation, &s.active_sign_verify]
                 .into_iter()
                 .flatten()
-                .any(|op| op_needs_context_login(&hsm, op));
+                .any(|op| op_needs_context_login(&hsm, slot_id, op));
             if !pending {
                 return CKR_OPERATION_NOT_INITIALIZED;
             }
@@ -1551,6 +1539,7 @@ pub extern "C" fn C_CreateObject(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let sess_read = sess.read();
         if !sess_read.is_rw() {
             return CKR_SESSION_READ_ONLY;
@@ -1605,9 +1594,8 @@ pub extern "C" fn C_CreateObject(
         }
         drop(sess_read);
 
-        match hsm.object_store.create_object(&template) {
+        match hsm.object_store.create_object(slot_id, session, &template) {
             Ok(handle) => {
-                set_creator_session(&hsm, handle, session);
                 let _ = hsm.audit_log.record(
                     session as u64,
                     AuditOperation::CreateObject,
@@ -1638,12 +1626,13 @@ pub extern "C" fn C_DestroyObject(session: CK_SESSION_HANDLE, object: CK_OBJECT_
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         if !sess.read().is_rw() {
             return CKR_SESSION_READ_ONLY;
         }
 
         // PKCS#11: check CKA_DESTROYABLE before destroying
-        let obj = match hsm.object_store.get_object(object) {
+        let obj = match hsm.object_store.get_object(slot_id, object) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -1654,24 +1643,11 @@ pub extern "C" fn C_DestroyObject(session: CK_SESSION_HANDLE, object: CK_OBJECT_
         if !obj_read.destroyable {
             return CKR_ATTRIBUTE_READ_ONLY;
         }
-        // Capture key material reference for GCM counter cleanup
-        let key_bytes: Option<Vec<u8>> = obj_read
-            .key_material
-            .as_ref()
-            .map(|km| km.as_bytes().to_vec());
         drop(obj_read);
         drop(obj);
 
-        let slot_id = sess.read().slot_id;
-        match hsm.object_store.destroy_object(object) {
+        match hsm.object_store.destroy_object(slot_id, object) {
             Ok(()) => {
-                // Clean up per-key GCM/IV counters now that the key is destroyed
-                if let Some(ref kb) = key_bytes {
-                    crate::crypto::encrypt::remove_gcm_counter(kb);
-                }
-                // Evict any cached parsed RSA keys for this handle so the
-                // cache does not retain key material past destruction.
-                crate::crypto::sign::evict_cached_keys(slot_id as u64, object as u64);
                 let _ = hsm.audit_log.record(
                     session as u64,
                     AuditOperation::DestroyObject,
@@ -1705,9 +1681,10 @@ pub extern "C" fn C_GetObjectSize(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
 
         // PKCS#11 §4.4: Private objects must not be accessible without login.
-        let obj_ref = match hsm.object_store.get_object(object) {
+        let obj_ref = match hsm.object_store.get_object(slot_id, object) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -1715,7 +1692,7 @@ pub extern "C" fn C_GetObjectSize(
             return CKR_USER_NOT_LOGGED_IN;
         }
 
-        match hsm.object_store.get_object_size(object) {
+        match hsm.object_store.get_object_size(slot_id, object) {
             Ok(size) => {
                 unsafe {
                     *pul_size = size;
@@ -1755,8 +1732,9 @@ pub extern "C" fn C_GetAttributeValue(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
 
-        let obj = match hsm.object_store.get_object(object) {
+        let obj = match hsm.object_store.get_object(slot_id, object) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -1831,6 +1809,7 @@ pub extern "C" fn C_SetAttributeValue(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         {
             let sess_read = sess.read();
             if !sess_read.is_rw() {
@@ -1838,7 +1817,7 @@ pub extern "C" fn C_SetAttributeValue(
             }
         }
 
-        let obj = match hsm.object_store.get_object(object) {
+        let obj = match hsm.object_store.get_object(slot_id, object) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -1921,6 +1900,7 @@ pub extern "C" fn C_FindObjectsInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if sess.find_context.is_some() {
@@ -1937,7 +1917,9 @@ pub extern "C" fn C_FindObjectsInit(
         };
 
         let is_logged_in = sess.state.is_user();
-        let results = hsm.object_store.find_objects(&template, is_logged_in);
+        let results = hsm
+            .object_store
+            .find_objects(&template, is_logged_in, slot_id);
 
         sess.find_context = Some(FindContext {
             results,
@@ -2047,6 +2029,7 @@ pub extern "C" fn C_EncryptInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if matches!(
@@ -2086,7 +2069,7 @@ pub extern "C" fn C_EncryptInit(
         }
 
         // Verify key exists and has CKA_ENCRYPT
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -2208,6 +2191,7 @@ pub extern "C" fn C_Encrypt(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         let (mechanism, key_handle, mech_param) = match &sess.active_operation {
@@ -2235,7 +2219,7 @@ pub extern "C" fn C_Encrypt(
         let data = unsafe { slice::from_raw_parts(p_data, data_len as usize) };
 
         // Get key material
-        let obj = match hsm.object_store.get_object(key_handle) {
+        let obj = match hsm.object_store.get_object(slot_id, key_handle) {
             Ok(o) => o,
             Err(e) => {
                 sess.active_operation = None;
@@ -2450,6 +2434,7 @@ pub extern "C" fn C_DecryptInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if matches!(
@@ -2487,7 +2472,7 @@ pub extern "C" fn C_DecryptInit(
             return rv;
         }
 
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -2567,6 +2552,7 @@ pub extern "C" fn C_Decrypt(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Decrypt { .. })
@@ -2598,7 +2584,7 @@ pub extern "C" fn C_Decrypt(
         }
         let data = unsafe { slice::from_raw_parts(p_encrypted_data, encrypted_data_len as usize) };
 
-        let obj = match hsm.object_store.get_object(key_handle) {
+        let obj = match hsm.object_store.get_object(slot_id, key_handle) {
             Ok(o) => o,
             Err(e) => {
                 sess.active_operation = None;
@@ -2762,6 +2748,7 @@ pub extern "C" fn C_SignInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if !sess.state.is_user() {
@@ -2782,7 +2769,7 @@ pub extern "C" fn C_SignInit(
         }
 
         // CKM_ML_DSA / CKM_SLH_DSA take the parameter set from the key.
-        let mechanism = match resolve_pqc_sign_mechanism(&hsm, p_mechanism, key) {
+        let mechanism = match resolve_pqc_sign_mechanism(&hsm, slot_id, p_mechanism, key) {
             Ok(m) => m,
             Err(rv) => return rv,
         };
@@ -2807,7 +2794,7 @@ pub extern "C" fn C_SignInit(
             return rv;
         }
 
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -2879,6 +2866,7 @@ pub extern "C" fn C_Sign(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Sign { .. })
@@ -2901,7 +2889,7 @@ pub extern "C" fn C_Sign(
         }
         let data = unsafe { slice::from_raw_parts(p_data, data_len as usize) };
 
-        let obj = match hsm.object_store.get_object(key_handle) {
+        let obj = match hsm.object_store.get_object(slot_id, key_handle) {
             Ok(o) => o,
             Err(e) => {
                 sess.active_operation = None;
@@ -3295,6 +3283,7 @@ pub extern "C" fn C_VerifyInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if sess.active_sign_verify.is_some()
@@ -3312,7 +3301,7 @@ pub extern "C" fn C_VerifyInit(
         }
 
         // CKM_ML_DSA / CKM_SLH_DSA take the parameter set from the key.
-        let mechanism = match resolve_pqc_sign_mechanism(&hsm, p_mechanism, key) {
+        let mechanism = match resolve_pqc_sign_mechanism(&hsm, slot_id, p_mechanism, key) {
             Ok(m) => m,
             Err(rv) => return rv,
         };
@@ -3326,7 +3315,7 @@ pub extern "C" fn C_VerifyInit(
             return rv;
         }
 
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -3399,6 +3388,7 @@ pub extern "C" fn C_Verify(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         let (mechanism, key_handle) = match &sess.active_operation {
@@ -3417,7 +3407,7 @@ pub extern "C" fn C_Verify(
         let data = unsafe { slice::from_raw_parts(p_data, data_len as usize) };
         let signature = unsafe { slice::from_raw_parts(p_signature, signature_len as usize) };
 
-        let obj = match hsm.object_store.get_object(key_handle) {
+        let obj = match hsm.object_store.get_object(slot_id, key_handle) {
             Ok(o) => o,
             Err(e) => {
                 sess.active_operation = None;
@@ -3508,6 +3498,7 @@ pub extern "C" fn C_GenerateKey(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         if !sess.read().is_rw() {
             return CKR_SESSION_READ_ONLY;
         }
@@ -3681,10 +3672,8 @@ pub extern "C" fn C_GenerateKey(
                 _ => {}
             }
         }
-
-        obj.session_handle = Some(session);
         obj.mark_generated();
-        if let Err(e) = hsm.object_store.insert_object(obj) {
+        if let Err(e) = hsm.object_store.insert_object(slot_id, session, obj) {
             return err_to_rv(e);
         }
 
@@ -3732,6 +3721,7 @@ pub extern "C" fn C_GenerateKeyPair(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         if !sess.read().is_rw() {
             return CKR_SESSION_READ_ONLY;
         }
@@ -3790,16 +3780,32 @@ pub extern "C" fn C_GenerateKeyPair(
         }
 
         let result = match mechanism {
-            CKM_RSA_PKCS_KEY_PAIR_GEN => generate_rsa_keypair(&hsm, &pub_template, &priv_template),
-            CKM_EC_KEY_PAIR_GEN => generate_ec_keypair(&hsm, &pub_template, &priv_template),
-            CKM_EC_EDWARDS_KEY_PAIR_GEN | CKM_EDDSA => {
-                generate_ed25519_keypair(&hsm, mechanism, &pub_template, &priv_template)
+            CKM_RSA_PKCS_KEY_PAIR_GEN => {
+                generate_rsa_keypair(&hsm, slot_id, session, &pub_template, &priv_template)
             }
+            CKM_EC_KEY_PAIR_GEN => {
+                generate_ec_keypair(&hsm, slot_id, session, &pub_template, &priv_template)
+            }
+            CKM_EC_EDWARDS_KEY_PAIR_GEN | CKM_EDDSA => generate_ed25519_keypair(
+                &hsm,
+                slot_id,
+                session,
+                mechanism,
+                &pub_template,
+                &priv_template,
+            ),
             m if pqc::is_ml_kem_mechanism(m)
                 || pqc::is_ml_dsa_mechanism(m)
                 || pqc::is_slh_dsa_mechanism(m) =>
             {
-                generate_pqc_keypair(&hsm, mechanism, &pub_template, &priv_template)
+                generate_pqc_keypair(
+                    &hsm,
+                    slot_id,
+                    session,
+                    mechanism,
+                    &pub_template,
+                    &priv_template,
+                )
             }
             _ => return CKR_MECHANISM_INVALID,
         };
@@ -3807,8 +3813,6 @@ pub extern "C" fn C_GenerateKeyPair(
             Ok(r) => r,
             Err(rv) => return rv,
         };
-        set_creator_session(&hsm, pub_handle, session);
-        set_creator_session(&hsm, priv_handle, session);
 
         let _ = hsm.audit_log.record(
             session as u64,
@@ -3833,6 +3837,8 @@ pub extern "C" fn C_GenerateKeyPair(
 /// RSA key pair generation helper
 fn generate_rsa_keypair(
     hsm: &HsmCore,
+    slot_id: CK_SLOT_ID,
+    session: CK_SESSION_HANDLE,
     pub_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
     priv_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
 ) -> Result<(CK_OBJECT_HANDLE, CK_OBJECT_HANDLE, u32), CK_RV> {
@@ -3914,7 +3920,7 @@ fn generate_rsa_keypair(
     pub_obj.mark_generated();
     priv_obj.mark_generated();
     hsm.object_store
-        .insert_objects(vec![pub_obj, priv_obj])
+        .insert_objects(slot_id, session, vec![pub_obj, priv_obj])
         .map_err(err_to_rv)?;
     Ok((pub_handle, priv_handle, modulus_bits))
 }
@@ -3922,6 +3928,8 @@ fn generate_rsa_keypair(
 /// EC key pair generation helper (P-256 / P-384)
 fn generate_ec_keypair(
     hsm: &HsmCore,
+    slot_id: CK_SLOT_ID,
+    session: CK_SESSION_HANDLE,
     pub_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
     priv_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
 ) -> Result<(CK_OBJECT_HANDLE, CK_OBJECT_HANDLE, u32), CK_RV> {
@@ -4021,7 +4029,7 @@ fn generate_ec_keypair(
     pub_obj.mark_generated();
     priv_obj.mark_generated();
     hsm.object_store
-        .insert_objects(vec![pub_obj, priv_obj])
+        .insert_objects(slot_id, session, vec![pub_obj, priv_obj])
         .map_err(err_to_rv)?;
     Ok((pub_handle, priv_handle, key_bits))
 }
@@ -4088,6 +4096,8 @@ fn check_curve25519_template(template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)]) -> Resul
 /// Ed25519 key pair generation helper
 fn generate_ed25519_keypair(
     hsm: &HsmCore,
+    slot_id: CK_SLOT_ID,
+    session: CK_SESSION_HANDLE,
     mechanism: CK_MECHANISM_TYPE,
     pub_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
     priv_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
@@ -4168,7 +4178,7 @@ fn generate_ed25519_keypair(
     pub_obj.mark_generated();
     priv_obj.mark_generated();
     hsm.object_store
-        .insert_objects(vec![pub_obj, priv_obj])
+        .insert_objects(slot_id, session, vec![pub_obj, priv_obj])
         .map_err(err_to_rv)?;
     Ok((pub_handle, priv_handle, 256))
 }
@@ -4176,6 +4186,8 @@ fn generate_ed25519_keypair(
 /// PQC key pair generation helper (ML-KEM, ML-DSA, SLH-DSA)
 fn generate_pqc_keypair(
     hsm: &HsmCore,
+    slot_id: CK_SLOT_ID,
+    session: CK_SESSION_HANDLE,
     mechanism: CK_MECHANISM_TYPE,
     pub_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
     priv_template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
@@ -4296,7 +4308,7 @@ fn generate_pqc_keypair(
     pub_obj.mark_generated();
     priv_obj.mark_generated();
     hsm.object_store
-        .insert_objects(vec![pub_obj, priv_obj])
+        .insert_objects(slot_id, session, vec![pub_obj, priv_obj])
         .map_err(err_to_rv)?;
     Ok((pub_handle, priv_handle, key_bits))
 }
@@ -4658,7 +4670,7 @@ pub extern "C" fn C_SetOperationState(
             }
             let obj = hsm
                 .object_store
-                .get_object(saved)
+                .get_object(slot_id, saved)
                 .map_err(|_| CKR_KEY_HANDLE_INVALID)?;
             if obj.read().private && !is_user {
                 return Err(CKR_USER_NOT_LOGGED_IN);
@@ -4791,13 +4803,14 @@ pub extern "C" fn C_CopyObject(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let sess = sess.read();
         if !sess.is_rw() {
             return CKR_SESSION_READ_ONLY;
         }
 
         // Get source object
-        let src_arc = match hsm.object_store.get_object(h_object) {
+        let src_arc = match hsm.object_store.get_object(slot_id, h_object) {
             Ok(o) => o,
             Err(_) => return CKR_OBJECT_HANDLE_INVALID,
         };
@@ -5008,10 +5021,8 @@ pub extern "C" fn C_CopyObject(
                 }
             }
         }
-
-        new_obj.session_handle = Some(session);
         // Insert the new object
-        let result_handle = match hsm.object_store.insert_object(new_obj) {
+        let result_handle = match hsm.object_store.insert_object(slot_id, session, new_obj) {
             Ok(h) => h,
             Err(e) => return err_to_rv(e),
         };
@@ -5180,6 +5191,7 @@ pub extern "C" fn C_EncryptFinal(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         // Length query: report a conservative upper-bound WITHOUT
@@ -5257,7 +5269,7 @@ pub extern "C" fn C_EncryptFinal(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -5431,6 +5443,7 @@ pub extern "C" fn C_DecryptFinal(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Decrypt { .. })
@@ -5515,7 +5528,7 @@ pub extern "C" fn C_DecryptFinal(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -5802,6 +5815,7 @@ pub extern "C" fn C_DigestKey(session: CK_SESSION_HANDLE, key: CK_OBJECT_HANDLE)
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let in_active_digest = sess.read().active_digest.is_some();
         {
             let sess_read = sess.read();
@@ -5817,7 +5831,7 @@ pub extern "C" fn C_DigestKey(session: CK_SESSION_HANDLE, key: CK_OBJECT_HANDLE)
         }
 
         // Look up the key object
-        let key_arc = match hsm.object_store.get_object(key) {
+        let key_arc = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -6070,6 +6084,7 @@ pub extern "C" fn C_SignFinal(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Sign { .. })
@@ -6095,7 +6110,7 @@ pub extern "C" fn C_SignFinal(
                 }) => (*mechanism, *key_handle),
                 _ => return CKR_OPERATION_NOT_INITIALIZED,
             };
-            let obj = match hsm.object_store.get_object(kh) {
+            let obj = match hsm.object_store.get_object(slot_id, kh) {
                 Ok(o) => o,
                 Err(e) => {
                     if in_sign_verify {
@@ -6149,7 +6164,7 @@ pub extern "C" fn C_SignFinal(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     if in_sign_verify {
@@ -6271,6 +6286,7 @@ pub extern "C" fn C_SignRecoverInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if !sess.state.is_user() {
@@ -6301,7 +6317,7 @@ pub extern "C" fn C_SignRecoverInit(
             return rv;
         }
 
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -6370,6 +6386,7 @@ pub extern "C" fn C_SignRecover(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::SignRecover { .. })
@@ -6402,7 +6419,7 @@ pub extern "C" fn C_SignRecover(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -6591,6 +6608,7 @@ pub extern "C" fn C_VerifyFinal(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         let in_sign_verify = sess.active_sign_verify.is_some();
@@ -6643,7 +6661,7 @@ pub extern "C" fn C_VerifyFinal(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     if in_sign_verify {
@@ -6752,6 +6770,7 @@ pub extern "C" fn C_VerifyRecoverInit(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         if sess.active_sign_verify.is_some()
@@ -6779,7 +6798,7 @@ pub extern "C" fn C_VerifyRecoverInit(
             return rv;
         }
 
-        let obj = match hsm.object_store.get_object(key) {
+        let obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(_) => return CKR_KEY_HANDLE_INVALID,
         };
@@ -6845,6 +6864,7 @@ pub extern "C" fn C_VerifyRecover(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
 
         let (mechanism, key_handle, cached_object) = match &sess.active_operation {
@@ -6872,7 +6892,7 @@ pub extern "C" fn C_VerifyRecover(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -7088,6 +7108,7 @@ pub extern "C" fn C_DecryptDigestUpdate(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Decrypt { .. })
@@ -7149,7 +7170,7 @@ pub extern "C" fn C_DecryptDigestUpdate(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -7405,6 +7426,7 @@ pub extern "C" fn C_DecryptVerifyUpdate(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let mut sess = sess.write();
         if let Err(rv) = enforce_context_login(&hsm, &mut sess, |op| {
             matches!(op, ActiveOperation::Decrypt { .. })
@@ -7469,7 +7491,7 @@ pub extern "C" fn C_DecryptVerifyUpdate(
         let obj = if let Some(cached) = cached_object {
             cached
         } else {
-            match hsm.object_store.get_object(key_handle) {
+            match hsm.object_store.get_object(slot_id, key_handle) {
                 Ok(o) => o,
                 Err(e) => {
                     sess.active_operation = None;
@@ -7622,6 +7644,7 @@ pub extern "C" fn C_WrapKey(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         // Capture login state once under lock to avoid TOCTOU races
         let is_logged_in = sess.read().state.is_user();
 
@@ -7637,7 +7660,7 @@ pub extern "C" fn C_WrapKey(
         }
 
         // Get wrapping key material
-        let wk_obj = match hsm.object_store.get_object(wrapping_key) {
+        let wk_obj = match hsm.object_store.get_object(slot_id, wrapping_key) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -7672,7 +7695,7 @@ pub extern "C" fn C_WrapKey(
         drop(wk_obj);
 
         // Get key to wrap
-        let key_obj = match hsm.object_store.get_object(key) {
+        let key_obj = match hsm.object_store.get_object(slot_id, key) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -7769,6 +7792,7 @@ pub extern "C" fn C_UnwrapKey(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         let sess_read = sess.read();
         if !sess_read.is_rw() {
             return CKR_SESSION_READ_ONLY;
@@ -7789,7 +7813,7 @@ pub extern "C" fn C_UnwrapKey(
         }
 
         // Get unwrapping key
-        let uk_obj = match hsm.object_store.get_object(unwrapping_key) {
+        let uk_obj = match hsm.object_store.get_object(slot_id, unwrapping_key) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -8019,9 +8043,7 @@ pub extern "C" fn C_UnwrapKey(
                 _ => {}
             }
         }
-
-        obj.session_handle = Some(session);
-        if let Err(e) = hsm.object_store.insert_object(obj) {
+        if let Err(e) = hsm.object_store.insert_object(slot_id, session, obj) {
             return err_to_rv(e);
         }
         unsafe {
@@ -8055,6 +8077,7 @@ pub extern "C" fn C_DeriveKey(
             Ok(s) => s,
             Err(e) => return err_to_rv(e),
         };
+        let slot_id = sess.read().slot_id;
         if !sess.read().is_rw() {
             return CKR_SESSION_READ_ONLY;
         }
@@ -8071,7 +8094,7 @@ pub extern "C" fn C_DeriveKey(
         }
 
         // Get base key
-        let bk_obj = match hsm.object_store.get_object(base_key) {
+        let bk_obj = match hsm.object_store.get_object(slot_id, base_key) {
             Ok(o) => o,
             Err(e) => return err_to_rv(e),
         };
@@ -8245,9 +8268,7 @@ pub extern "C" fn C_DeriveKey(
                 _ => {}
             }
         }
-
-        obj.session_handle = Some(session);
-        if let Err(e) = hsm.object_store.insert_object(obj) {
+        if let Err(e) = hsm.object_store.insert_object(slot_id, session, obj) {
             return err_to_rv(e);
         }
         unsafe {

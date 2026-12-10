@@ -145,23 +145,23 @@ mod tests {
         // Object 1: Active with expired end_date → should transition to Deactivated
         let mut obj1 = make_object(1, "expired-key", KeyLifecycleState::Active);
         obj1.end_date = Some(date_offset_days(-5));
-        store.insert_object(obj1).unwrap();
+        store.insert_object(0, 0, obj1).unwrap();
 
         // Object 2: Active with future start_date → effective is PreActivation
         // but stored state is Active, so effective_lifecycle_state returns PreActivation
         let mut obj2 = make_object(2, "future-key", KeyLifecycleState::Active);
         obj2.start_date = Some(date_offset_days(30));
-        store.insert_object(obj2).unwrap();
+        store.insert_object(0, 0, obj2).unwrap();
 
         // Object 3: Already Compromised — should NOT change
         let mut obj3 = make_object(3, "compromised-key", KeyLifecycleState::Compromised);
         obj3.start_date = Some(date_offset_days(-30));
         obj3.end_date = Some(date_offset_days(30));
-        store.insert_object(obj3).unwrap();
+        store.insert_object(0, 0, obj3).unwrap();
 
         // Object 4: Active with no dates — no change
         let obj4 = make_object(4, "normal-key", KeyLifecycleState::Active);
-        store.insert_object(obj4).unwrap();
+        store.insert_object(0, 0, obj4).unwrap();
 
         let transitions = KeyLifecycleManager::sweep_objects(&store);
 
@@ -203,10 +203,10 @@ mod tests {
 
         // All objects already in correct state
         let obj = make_object(1, "active-key", KeyLifecycleState::Active);
-        store.insert_object(obj).unwrap();
+        store.insert_object(0, 0, obj).unwrap();
 
         let obj2 = make_object(2, "compromised", KeyLifecycleState::Compromised);
-        store.insert_object(obj2).unwrap();
+        store.insert_object(0, 0, obj2).unwrap();
 
         let transitions = KeyLifecycleManager::sweep_objects(&store);
         assert!(transitions.is_empty());
@@ -218,12 +218,12 @@ mod tests {
 
         let mut obj = make_object(1, "expiring", KeyLifecycleState::Active);
         obj.end_date = Some(date_offset_days(-1));
-        store.insert_object(obj).unwrap();
+        store.insert_object(0, 0, obj).unwrap();
 
         let _transitions = KeyLifecycleManager::sweep_objects(&store);
 
         // Verify the stored state was actually updated
-        let arc = store.get_object(1).unwrap();
+        let arc = store.get_object(0, 1).unwrap();
         let obj = arc.read();
         assert_eq!(obj.lifecycle_state, KeyLifecycleState::Deactivated);
     }

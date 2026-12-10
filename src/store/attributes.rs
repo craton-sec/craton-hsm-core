@@ -314,9 +314,13 @@ impl ObjectStore {
         self.handle_to_store_key.lock().remove(&handle);
     }
 
-    /// Create a new object from a template of attributes
+    /// Create a new object on `slot_id` from a template of attributes.
+    /// `session` is the creating session: a session object (CKA_TOKEN false)
+    /// is destroyed when it closes (PKCS#11 §5.6.2).
     pub fn create_object(
         &self,
+        slot_id: CK_SLOT_ID,
+        session: CK_SESSION_HANDLE,
         template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
     ) -> HsmResult<CK_OBJECT_HANDLE> {
         // Enforce maximum object count to prevent resource exhaustion
@@ -333,6 +337,8 @@ impl ObjectStore {
 
         let handle = self.handle_alloc.next()?;
         let mut obj = StoredObject::new(handle, class);
+        obj.slot_id = slot_id;
+        obj.session_handle = Some(session);
 
         // Apply all attributes from template
         for (attr_type, value) in template {
@@ -402,7 +408,14 @@ impl ObjectStore {
     ///
     /// Returns the handle on success, or `Err(DeviceMemory)` if the store
     /// has reached its maximum object capacity.
-    pub fn insert_object(&self, obj: StoredObject) -> HsmResult<CK_OBJECT_HANDLE> {
+    pub fn insert_object(
+        &self,
+        slot_id: CK_SLOT_ID,
+        session: CK_SESSION_HANDLE,
+        mut obj: StoredObject,
+    ) -> HsmResult<CK_OBJECT_HANDLE> {
+        obj.slot_id = slot_id;
+        obj.session_handle = Some(session);
         // Enforce maximum object count to prevent resource exhaustion
         if self.objects.len() >= MAX_OBJECTS {
             return Err(HsmError::DeviceMemory);
@@ -431,7 +444,16 @@ impl ObjectStore {
     ///
     /// Returns the handles in the same order as `objs`, or `Err(DeviceMemory)`
     /// if the store cannot accommodate the whole set.
-    pub fn insert_objects(&self, objs: Vec<StoredObject>) -> HsmResult<Vec<CK_OBJECT_HANDLE>> {
+    pub fn insert_objects(
+        &self,
+        slot_id: CK_SLOT_ID,
+        session: CK_SESSION_HANDLE,
+        mut objs: Vec<StoredObject>,
+    ) -> HsmResult<Vec<CK_OBJECT_HANDLE>> {
+        for obj in &mut objs {
+            obj.slot_id = slot_id;
+            obj.session_handle = Some(session);
+        }
         if objs.is_empty() {
             return Ok(Vec::new());
         }
@@ -460,7 +482,9 @@ impl ObjectStore {
     ///
     /// Checks the `destroyable` flag **before** removing from the map to avoid
     /// a TOCTOU race where a non-destroyable object could be permanently lost.
-    pub fn destroy_object(&self, handle: CK_OBJECT_HANDLE) -> HsmResult<()> {
+    pub fn destroy_object(&self, slot_id: CK_SLOT_ID, handle: CK_OBJECT_HANDLE) -> HsmResult<()> {
+        // Another slot's object does not exist from this slot's view.
+        self.get_object(slot_id, handle)?;
         // Atomic check-and-remove: the destroyable check and removal happen
         // while the DashMap shard lock is held, eliminating the TOCTOU window.
         let removed = self
@@ -468,8 +492,8 @@ impl ObjectStore {
             .remove_if(&handle, |_k, v| v.read().destroyable);
 
         match removed {
-            Some(_) => {
-                // Successfully removed a destroyable object
+            Some((_, obj)) => {
+                forget_key_state(handle, &obj.read());
                 self.unpersist_object(handle);
                 Ok(())
             }
@@ -488,30 +512,46 @@ impl ObjectStore {
     /// Destroy the session objects whose creating session `is_closed`
     /// (PKCS#11 §5.6.2). Dropping the object zeroizes its key material.
     pub fn destroy_session_objects(&self, is_closed: impl Fn(CK_SESSION_HANDLE) -> bool) {
-        self.objects.retain(|_, obj| {
+        self.objects.retain(|&handle, obj| {
             let o = obj.read();
-            o.token_object || !o.session_handle.is_some_and(&is_closed)
+            let keep = o.token_object || !o.session_handle.is_some_and(&is_closed);
+            if !keep {
+                forget_key_state(handle, &o);
+            }
+            keep
         });
     }
 
-    /// Get an object by handle
-    pub fn get_object(&self, handle: CK_OBJECT_HANDLE) -> HsmResult<Arc<RwLock<StoredObject>>> {
+    /// Get an object of `slot_id` by handle. Another slot's object is
+    /// reported as an invalid handle, so tokens never see each other's keys.
+    pub fn get_object(
+        &self,
+        slot_id: CK_SLOT_ID,
+        handle: CK_OBJECT_HANDLE,
+    ) -> HsmResult<Arc<RwLock<StoredObject>>> {
         self.objects
             .get(&handle)
             .map(|o| o.value().clone())
+            .filter(|o| o.read().slot_id == slot_id)
             .ok_or(HsmError::ObjectHandleInvalid)
     }
 
     /// Get object size
-    pub fn get_object_size(&self, handle: CK_OBJECT_HANDLE) -> HsmResult<CK_ULONG> {
-        let obj = self.get_object(handle)?;
+    pub fn get_object_size(
+        &self,
+        slot_id: CK_SLOT_ID,
+        handle: CK_OBJECT_HANDLE,
+    ) -> HsmResult<CK_ULONG> {
+        let obj = self.get_object(slot_id, handle)?;
         let size = obj.read().approximate_size();
         Ok(size)
     }
 
-    /// Clear all objects (used by C_InitToken per PKCS#11 spec)
-    pub fn clear(&self) {
-        self.objects.clear();
+    /// Destroy every object of `slot_id` (C_InitToken per PKCS#11 spec).
+    /// Persistence is single-slot (config validation), so the on-disk store
+    /// is cleared whole.
+    pub fn clear(&self, slot_id: CK_SLOT_ID) {
+        self.objects.retain(|_, o| o.read().slot_id != slot_id);
         self.handle_to_store_key.lock().clear();
 
         // Also clear the persistent store
@@ -546,7 +586,7 @@ impl ObjectStore {
     /// rotation attempt, so partial progress is the worst case.
     pub fn clear_and_rotate(&self) -> HsmResult<()> {
         // Step 1: standard wipe (in-memory + redb table delete).
-        self.clear();
+        self.clear(0);
 
         // Step 2: only rotate the persist key if one was actually set —
         // a store that was never logged into has nothing to rotate, and
@@ -590,7 +630,7 @@ impl ObjectStore {
         }
     }
 
-    /// Find objects matching a template, scoped to a specific slot.
+    /// Find the objects of `slot_id` matching a template.
     ///
     /// Always iterates *all* objects and performs a full template match on
     /// each one (even those that will be filtered out) to avoid leaking
@@ -600,22 +640,7 @@ impl ObjectStore {
         &self,
         template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
         is_logged_in: bool,
-    ) -> Vec<CK_OBJECT_HANDLE> {
-        self.find_objects_for_slot(template, is_logged_in, None)
-    }
-
-    /// Find objects matching a template, optionally scoped to a specific slot.
-    ///
-    /// When `slot_id` is `Some`, only objects belonging to that slot are
-    /// returned. This prevents cross-slot object access in multi-slot
-    /// deployments.
-    ///
-    /// Always iterates *all* objects to maintain constant-time behavior.
-    pub fn find_objects_for_slot(
-        &self,
-        template: &[(CK_ATTRIBUTE_TYPE, Vec<u8>)],
-        is_logged_in: bool,
-        slot_id: Option<CK_ULONG>,
+        slot_id: CK_SLOT_ID,
     ) -> Vec<CK_OBJECT_HANDLE> {
         // Pre-allocate to maximum possible size so push() never reallocates.
         // This prevents timing differences between logged-in and logged-out
@@ -626,8 +651,7 @@ impl ObjectStore {
             let obj = entry.value().read();
             let matches = obj.matches_template(template);
             let visible = !obj.private || is_logged_in;
-            let slot_ok = slot_id.map_or(true, |sid| obj.slot_id == sid);
-            if matches && visible && slot_ok {
+            if matches && visible && obj.slot_id == slot_id {
                 results.push(*entry.key());
             }
         }
@@ -685,6 +709,15 @@ impl ObjectStore {
             .collect();
         ZeroizingObjects(objects)
     }
+}
+
+/// Drop the per-key nonce counters and parsed-key caches of a destroyed
+/// object, so no state derived from its key outlives it (#26).
+fn forget_key_state(handle: CK_OBJECT_HANDLE, obj: &StoredObject) {
+    if let Some(km) = obj.key_material.as_ref() {
+        crate::crypto::encrypt::remove_gcm_counter(km.as_bytes());
+    }
+    crate::crypto::sign::evict_cached_keys(obj.slot_id as u64, handle as u64);
 }
 
 /// Apply an attribute value to an object during creation.
@@ -1183,9 +1216,9 @@ mod tests {
         ];
 
         let handle = store
-            .create_object(&template)
+            .create_object(0, 0, &template)
             .expect("create_object should succeed");
-        let obj = store.get_object(handle).unwrap();
+        let obj = store.get_object(0, handle).unwrap();
         let obj = obj.read();
         assert!(
             obj.key_material.is_some(),

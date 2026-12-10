@@ -41,10 +41,10 @@ fn test_token_objects_survive_restart() {
             (CKA_VALUE, vec![0xAB; 32]), // AES-256 key
             (CKA_ENCRYPT, vec![1]),
         ];
-        let handle = obj_store.create_object(&template).unwrap();
+        let handle = obj_store.create_object(0, 0, &template).unwrap();
 
         // Verify we can read it back
-        let obj = obj_store.get_object(handle).unwrap();
+        let obj = obj_store.get_object(0, handle).unwrap();
         let obj = obj.read();
         assert_eq!(obj.label, b"persist-test-key");
         assert!(obj.token_object);
@@ -62,7 +62,7 @@ fn test_token_objects_survive_restart() {
         assert_eq!(loaded, 1, "Should have loaded 1 persisted object");
 
         // Verify we can find the object
-        let obj = obj_store.get_object(handle).unwrap();
+        let obj = obj_store.get_object(0, handle).unwrap();
         let obj = obj.read();
         assert_eq!(obj.label, b"persist-test-key");
         assert!(obj.token_object);
@@ -95,14 +95,14 @@ fn test_non_sensitive_non_extractable_key_survives_restart() {
         obj.extractable = false;
         obj.can_encrypt = true;
         obj.can_decrypt = true;
-        obj_store.insert_object(obj).unwrap()
+        obj_store.insert_object(0, 0, obj).unwrap()
     };
 
     let store = EncryptedStore::new(Some(&db_path)).unwrap();
     let obj_store = ObjectStore::with_persistence(store);
     obj_store.set_persist_key(*enc_key);
     assert_eq!(obj_store.load_from_store().unwrap(), 1);
-    let obj = obj_store.get_object(handle).unwrap();
+    let obj = obj_store.get_object(0, handle).unwrap();
     let obj = obj.read();
     assert_eq!(obj.label, b"bao-root-key");
     assert!(!obj.sensitive && !obj.extractable);
@@ -130,7 +130,7 @@ fn test_session_objects_not_persisted() {
             (CKA_LABEL, b"session-key".to_vec()),
             (CKA_VALUE, vec![0xCD; 16]),
         ];
-        obj_store.create_object(&template).unwrap();
+        obj_store.create_object(0, 0, &template).unwrap();
     }
 
     // Phase 2: Reopen - session object should NOT be there
@@ -166,11 +166,11 @@ fn test_clear_removes_persisted_objects() {
                 (CKA_LABEL, format!("key-{}", i).into_bytes()),
                 (CKA_VALUE, vec![0xEE; 32]),
             ];
-            obj_store.create_object(&template).unwrap();
+            obj_store.create_object(0, 0, &template).unwrap();
         }
 
         // Clear all (C_InitToken)
-        obj_store.clear();
+        obj_store.clear(0);
     }
 
     // Phase 2: Reopen - nothing should be there
@@ -205,8 +205,8 @@ fn test_destroy_removes_from_persistent_store() {
             (CKA_LABEL, b"to-destroy".to_vec()),
             (CKA_VALUE, vec![0xFF; 32]),
         ];
-        let handle = obj_store.create_object(&template).unwrap();
-        obj_store.destroy_object(handle).unwrap();
+        let handle = obj_store.create_object(0, 0, &template).unwrap();
+        obj_store.destroy_object(0, handle).unwrap();
     }
 
     // Phase 2: Reopen - destroyed object should be gone
@@ -255,7 +255,7 @@ fn test_wrong_pin_cannot_load_objects() {
             (CKA_LABEL, b"secret-key".to_vec()),
             (CKA_VALUE, vec![0x42; 32]),
         ];
-        obj_store.create_object(&template).unwrap();
+        obj_store.create_object(0, 0, &template).unwrap();
     }
 
     // Phase 2: Try to load with wrong PIN
@@ -296,7 +296,7 @@ fn test_insert_object_persists() {
         obj.key_material = Some(RawKeyMaterial::new(vec![0x99; 32]));
         obj.can_sign = true;
 
-        handle = obj_store.insert_object(obj).unwrap();
+        handle = obj_store.insert_object(0, 0, obj).unwrap();
     }
 
     // Phase 2: Verify it survived
@@ -308,7 +308,7 @@ fn test_insert_object_persists() {
         let loaded = obj_store.load_from_store().unwrap();
         assert_eq!(loaded, 1);
 
-        let obj = obj_store.get_object(handle).unwrap();
+        let obj = obj_store.get_object(0, handle).unwrap();
         let obj = obj.read();
         assert_eq!(obj.label, b"keygen-key");
         assert!(obj.can_sign);
@@ -327,8 +327,8 @@ fn test_no_persistence_by_default() {
         (CKA_LABEL, b"mem-only".to_vec()),
         (CKA_VALUE, vec![0x11; 16]),
     ];
-    let handle = obj_store.create_object(&template).unwrap();
-    let obj = obj_store.get_object(handle).unwrap();
+    let handle = obj_store.create_object(0, 0, &template).unwrap();
+    let obj = obj_store.get_object(0, handle).unwrap();
     assert_eq!(obj.read().label, b"mem-only");
 }
 
@@ -368,7 +368,7 @@ fn test_clear_and_rotate_invalidates_old_key() {
             (CKA_LABEL, b"to-be-wiped".to_vec()),
             (CKA_VALUE, vec![0x5A; 32]),
         ];
-        obj_store.create_object(&template).unwrap();
+        obj_store.create_object(0, 0, &template).unwrap();
 
         obj_store
             .clear_and_rotate()
@@ -438,7 +438,7 @@ fn test_multiple_objects_persist() {
                 (CKA_LABEL, format!("key-{}", i).into_bytes()),
                 (CKA_VALUE, vec![i; 32]),
             ];
-            obj_store.create_object(&template).unwrap();
+            obj_store.create_object(0, 0, &template).unwrap();
         }
     }
 
@@ -472,9 +472,9 @@ fn test_attribute_change_survives_reload_and_restart() {
         let store = EncryptedStore::new(Some(&db_path)).unwrap();
         let obj_store = ObjectStore::with_persistence(store);
         obj_store.set_persist_key(*enc_key);
-        let h = obj_store.create_object(&template).unwrap();
+        let h = obj_store.create_object(0, 0, &template).unwrap();
         {
-            let obj = obj_store.get_object(h).unwrap();
+            let obj = obj_store.get_object(0, h).unwrap();
             let mut obj = obj.write();
             obj.sensitive = true;
             obj.extractable = false;
@@ -482,7 +482,7 @@ fn test_attribute_change_survives_reload_and_restart() {
         obj_store.persist(h);
         // A second login reloads the store: it must not revert the change.
         obj_store.load_from_store().unwrap();
-        let obj = obj_store.get_object(h).unwrap();
+        let obj = obj_store.get_object(0, h).unwrap();
         assert!(obj.read().sensitive, "reload reverted CKA_SENSITIVE");
         h
     };
@@ -491,7 +491,7 @@ fn test_attribute_change_survives_reload_and_restart() {
     let obj_store = ObjectStore::with_persistence(store);
     obj_store.set_persist_key(*enc_key);
     obj_store.load_from_store().unwrap();
-    let obj = obj_store.get_object(handle).unwrap();
+    let obj = obj_store.get_object(0, handle).unwrap();
     let obj = obj.read();
     assert!(
         obj.sensitive && !obj.extractable,
