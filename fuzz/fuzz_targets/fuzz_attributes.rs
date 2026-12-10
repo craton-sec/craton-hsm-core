@@ -64,7 +64,7 @@ fn fuzz_create_with_random_template(data: &[u8]) {
 
     let store = ObjectStore::new();
     // This should handle any template gracefully (return error, not panic)
-    let _ = store.create_object(&template);
+    let _ = store.create_object(0, 0, &template);
 }
 
 fn fuzz_read_random_attributes(data: &[u8]) {

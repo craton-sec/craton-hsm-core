@@ -850,6 +850,15 @@ impl HsmConfig {
                 self.token.slot_count, MAX_SLOT_COUNT
             ));
         }
+        // shortcut: one encrypted object file and one object key serve the
+        // whole process, so persisted objects are slot 0 only; give the store
+        // a per-slot file and key before lifting this.
+        if self.token.slot_count > 1 && self.token.persist_objects {
+            errors.push(
+                "persist_objects requires slot_count = 1 (objects persist for slot 0 only)"
+                    .to_string(),
+            );
+        }
 
         // --- crypto_backend must be a known identifier ---
         if !VALID_BACKENDS.contains(&self.algorithms.crypto_backend.as_str()) {
@@ -905,6 +914,15 @@ impl HsmConfig {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn several_slots_cannot_share_one_object_store() {
+        let mut config = HsmConfig::default();
+        config.token.slot_count = 2;
+        assert!(config.validate().is_ok());
+        config.token.persist_objects = true;
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn derived_keys_extractable_by_default_rejected_in_fips_mode() {

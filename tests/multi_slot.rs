@@ -97,3 +97,33 @@ fn test_slot_ids_sorted() {
         assert!(ids[i] > ids[i - 1]);
     }
 }
+
+#[test]
+fn objects_are_invisible_across_slots() {
+    use craton_hsm::pkcs11_abi::constants::*;
+    let hsm = HsmCore::new(&config_with_slots(2));
+    hsm.init_token(1, b"so-pin-1234", b"Slot1 Token                     ")
+        .unwrap();
+    let store = hsm.object_store();
+    let key = store
+        .create_object(
+            1,
+            7,
+            &[
+                (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
+                (CKA_VALUE, vec![0xAB; 32]),
+            ],
+        )
+        .unwrap();
+
+    assert!(store.get_object(0, key).is_err());
+    assert!(store.get_object_size(0, key).is_err());
+    assert!(store.find_objects(&[], true, 0).is_empty());
+    assert!(store.destroy_object(0, key).is_err());
+    assert_eq!(store.find_objects(&[], true, 1), vec![key]);
+
+    // Re-initializing slot 0 must not wipe slot 1's objects.
+    hsm.init_token(0, b"so-pin-1234", b"Slot0 Token                     ")
+        .unwrap();
+    assert!(store.get_object(1, key).is_ok());
+}

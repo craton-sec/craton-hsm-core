@@ -392,7 +392,7 @@ pub(crate) fn stage_and_commit_objects(
 
     for obj in objects {
         let handle = obj.handle as u64;
-        if hsm.object_store().get_object(obj.handle).is_ok() {
+        if hsm.object_store().get_object(0, obj.handle).is_ok() {
             eprintln!(
                 "Warning: object handle {} already exists, skipping to avoid overwrite.",
                 handle
@@ -423,7 +423,7 @@ pub(crate) fn stage_and_commit_objects(
     let mut restored: usize = 0;
     for obj in staged {
         let handle = obj.handle as u64;
-        match hsm.object_store().insert_object(obj) {
+        match hsm.object_store().insert_object(0, 0, obj) {
             Ok(_) => restored += 1,
             Err(e) => {
                 return Err(format!(
@@ -531,7 +531,7 @@ mod tests {
         let objects = vec![make_test_object(1001), make_test_object(1002)];
         let blob = make_backup_blob(&config, &objects);
 
-        let pre_handles = hsm.object_store().find_objects(&[], true);
+        let pre_handles = hsm.object_store().find_objects(&[], true, 0);
         assert_eq!(
             pre_handles.len(),
             0,
@@ -559,7 +559,7 @@ mod tests {
         );
 
         // The object store MUST be untouched.
-        let post_handles = hsm.object_store().find_objects(&[], true);
+        let post_handles = hsm.object_store().find_objects(&[], true, 0);
         assert_eq!(
             post_handles.len(),
             0,
@@ -611,7 +611,7 @@ mod tests {
         for handle in &[2001u64, 2002, 2003] {
             let h = *handle as craton_hsm::pkcs11_abi::types::CK_OBJECT_HANDLE;
             assert!(
-                hsm.object_store().get_object(h).is_ok(),
+                hsm.object_store().get_object(0, h).is_ok(),
                 "object with handle {} should be present after restore",
                 handle
             );
@@ -651,7 +651,7 @@ mod tests {
         // Store is untouched — no object with handle 3001 exists.
         let handle = 3001u64 as craton_hsm::pkcs11_abi::types::CK_OBJECT_HANDLE;
         assert!(
-            hsm.object_store().get_object(handle).is_err(),
+            hsm.object_store().get_object(0, handle).is_err(),
             "no objects should have been inserted"
         );
     }
@@ -670,7 +670,7 @@ mod tests {
         // Pre-insert an object so handle 4001 is already taken.
         let existing = make_test_object(4001);
         hsm.object_store()
-            .insert_object(existing)
+            .insert_object(0, 0, existing)
             .expect("pre-insert");
 
         let batch = vec![
@@ -692,8 +692,8 @@ mod tests {
         // restored).
         let h1 = 4001u64 as craton_hsm::pkcs11_abi::types::CK_OBJECT_HANDLE;
         let h2 = 4002u64 as craton_hsm::pkcs11_abi::types::CK_OBJECT_HANDLE;
-        assert!(hsm.object_store().get_object(h1).is_ok());
-        assert!(hsm.object_store().get_object(h2).is_ok());
+        assert!(hsm.object_store().get_object(0, h1).is_ok());
+        assert!(hsm.object_store().get_object(0, h2).is_ok());
     }
 
     /// Regression: the CLI used to restore into a store it never unlocked, so
@@ -730,7 +730,7 @@ mod tests {
         }
         let hsm = HsmCore::new(&config);
         super::super::unlock_store(&hsm, &config, b"userpin1").expect("unlock");
-        assert_eq!(hsm.object_store().find_objects(&[], true).len(), 1);
+        assert_eq!(hsm.object_store().find_objects(&[], true, 0).len(), 1);
     }
 
     #[test]

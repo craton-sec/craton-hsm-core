@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{HsmError, HsmResult};
+use crate::pkcs11_abi::types::CK_SLOT_ID;
 use crate::store::encrypted_store::set_restrictive_permissions;
 
 /// Persisted lockout state for a single token.
@@ -35,10 +36,15 @@ pub struct LockoutStore {
 }
 
 impl LockoutStore {
-    /// Create a new lockout store. The file is created on first `save()`.
-    pub fn new(storage_dir: &std::path::Path) -> Self {
+    /// Create the lockout store of `slot_id`. The file is created on first
+    /// `save()`. Slot 0 keeps the original file name so existing state loads.
+    pub fn new(storage_dir: &std::path::Path, slot_id: CK_SLOT_ID) -> Self {
+        let name = match slot_id {
+            0 => "lockout_state.json".to_string(),
+            n => format!("lockout_state_{n}.json"),
+        };
         Self {
-            path: storage_dir.join("lockout_state.json"),
+            path: storage_dir.join(name),
         }
     }
 
@@ -188,6 +194,28 @@ impl LockoutStore {
     }
 }
 
+#[cfg(test)]
+mod slot_tests {
+    use super::*;
+
+    #[test]
+    fn each_slot_keeps_its_own_lockout_counters() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let locked = LockoutData {
+            user_pin_locked: true,
+            ..LockoutData::default()
+        };
+        LockoutStore::new(dir.path(), 1)
+            .save(&locked)
+            .expect("save");
+        assert!(LockoutStore::new(dir.path(), 1).load().user_pin_locked);
+        assert!(!LockoutStore::new(dir.path(), 0).load().user_pin_locked);
+        // Slot 0 keeps the pre-multi-slot file name.
+        assert!(!dir.path().join("lockout_state.json").exists());
+        assert!(dir.path().join("lockout_state_1.json").exists());
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -200,7 +228,7 @@ mod tests {
     #[test]
     fn save_writes_owner_only_permissions() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let store = LockoutStore::new(dir.path());
+        let store = LockoutStore::new(dir.path(), 0);
         store
             .save(&LockoutData::default())
             .expect("save must succeed");

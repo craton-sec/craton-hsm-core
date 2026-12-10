@@ -85,12 +85,12 @@ pub fn list(config_path: &str, json: bool) -> CliResult {
     // Require authentication to view private objects
     authenticate_user(&hsm, &config)?;
 
-    let handles = hsm.object_store().find_objects(&[], true);
+    let handles = hsm.object_store().find_objects(&[], true, 0);
 
     if json {
         let mut objects = Vec::new();
         for handle in &handles {
-            if let Ok(obj_lock) = hsm.object_store().get_object(*handle) {
+            if let Ok(obj_lock) = hsm.object_store().get_object(0, *handle) {
                 let obj = obj_lock.read();
                 let label = String::from_utf8_lossy(&obj.label).trim().to_string();
                 objects.push(serde_json::json!({
@@ -117,7 +117,7 @@ pub fn list(config_path: &str, json: bool) -> CliResult {
         ]);
 
         for handle in &handles {
-            if let Ok(obj_lock) = hsm.object_store().get_object(*handle) {
+            if let Ok(obj_lock) = hsm.object_store().get_object(0, *handle) {
                 let obj = obj_lock.read();
                 let label = String::from_utf8_lossy(&obj.label).trim().to_string();
                 let class = output::object_class_name(obj.class as u64);
@@ -196,7 +196,7 @@ pub fn import(config_path: &str, file: &str, label: &str, key_type: &str) -> Cli
 
     let handle = hsm
         .object_store()
-        .create_object(&template)
+        .create_object(0, 0, &template)
         .map_err(|e| format!("Failed to import key: {:?}", e));
 
     // Zeroize all template value buffers — especially CKA_VALUE which contains
@@ -231,7 +231,7 @@ pub fn delete(config_path: &str, handle: u64, force: bool) -> CliResult {
     let (label, orig_class, orig_key_type, orig_sensitive) = {
         let obj_lock = hsm
             .object_store()
-            .get_object(handle)
+            .get_object(0, handle)
             .map_err(|_| format!("Object handle {} not found", handle))?;
         let obj = obj_lock.read();
         (
@@ -258,7 +258,7 @@ pub fn delete(config_path: &str, handle: u64, force: bool) -> CliResult {
     {
         let obj_lock = hsm
             .object_store()
-            .get_object(handle)
+            .get_object(0, handle)
             .map_err(|_| format!("Object handle {} no longer exists", handle))?;
         let obj = obj_lock.read();
         let current_label = String::from_utf8_lossy(&obj.label).trim().to_string();
@@ -280,7 +280,7 @@ pub fn delete(config_path: &str, handle: u64, force: bool) -> CliResult {
     }
 
     hsm.object_store()
-        .destroy_object(handle)
+        .destroy_object(0, handle)
         .map_err(|e| format!("Failed to destroy object: {:?}", e))?;
 
     println!("Object {} deleted.", handle);

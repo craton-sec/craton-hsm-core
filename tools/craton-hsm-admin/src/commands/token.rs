@@ -134,7 +134,7 @@ pub fn status(config_path: &str, json: bool) -> CliResult {
         .get_token(0)
         .map_err(|_| "Failed to access token.")?;
 
-    let obj_count = hsm.object_store().find_objects(&[], true).len();
+    let obj_count = hsm.object_store().find_objects(&[], true, 0).len();
     let audit_count = hsm.audit_log().entry_count();
 
     if json {

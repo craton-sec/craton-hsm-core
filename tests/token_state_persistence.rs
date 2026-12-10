@@ -332,11 +332,15 @@ fn user_pin_reset_cannot_orphan_persisted_objects() {
         .expect("new PIN must unlock the object store");
 
     hsm.object_store()
-        .create_object(&[
-            (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
-            (CKA_TOKEN, vec![1u8]),
-            (CKA_VALUE, vec![0xAB; 32]),
-        ])
+        .create_object(
+            0,
+            0,
+            &[
+                (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
+                (CKA_TOKEN, vec![1u8]),
+                (CKA_VALUE, vec![0xAB; 32]),
+            ],
+        )
         .expect("create token object");
     hsm.logout(0).expect("logout");
 

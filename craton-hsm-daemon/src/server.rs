@@ -291,6 +291,7 @@ impl HsmServiceImpl {
                 let _ = self.hsm.session_manager().close_session(handle, &token);
             }
         }
+        self.hsm.destroy_closed_session_objects();
     }
 
     /// (#3) Acquire the login_attempts lock, recovering from poisoned state.
@@ -601,6 +602,7 @@ const FORBIDDEN_TEMPLATE_ATTRS: &[u64] = &[
 fn store_derived_key(
     hsm: &HsmCore,
     slot_id: CK_ULONG,
+    session: CK_ULONG,
     derived_tpl: &craton_hsm::crypto::derive::DerivedKeyTemplate,
     derived_material: craton_hsm::store::key_material::RawKeyMaterial,
     template: &[(craton_hsm::pkcs11_abi::types::CK_ATTRIBUTE_TYPE, Vec<u8>)],
@@ -636,7 +638,7 @@ fn store_derived_key(
 
     let new_handle = hsm
         .object_store()
-        .insert_object(obj)
+        .insert_object(slot_id, session, obj)
         .map_err(hsm_err_to_status)?;
 
     Ok(new_handle as u64)
@@ -723,6 +725,7 @@ impl HsmService for HsmServiceImpl {
                 .close_session(session_handle, &token)
                 .map_err(hsm_err_to_status)?;
             lock(&self.sessions).remove(&session_handle);
+            self.hsm.destroy_closed_session_objects();
 
             // (#18) Audit session close
             self.audit(
@@ -1097,7 +1100,11 @@ impl HsmService for HsmServiceImpl {
             let key_handle = self
                 .hsm
                 .object_store()
-                .insert_object(obj)
+                .insert_object(
+                    slot_id,
+                    to_ck_ulong(req.session_handle, "session_handle")?,
+                    obj,
+                )
                 .map_err(hsm_err_to_status)?;
 
             self.audit(
@@ -1442,12 +1449,20 @@ impl HsmService for HsmServiceImpl {
             let pub_h = self
                 .hsm
                 .object_store()
-                .insert_object(pub_obj)
+                .insert_object(
+                    slot_id,
+                    to_ck_ulong(req.session_handle, "session_handle")?,
+                    pub_obj,
+                )
                 .map_err(hsm_err_to_status)?;
             let priv_h = self
                 .hsm
                 .object_store()
-                .insert_object(priv_obj)
+                .insert_object(
+                    slot_id,
+                    to_ck_ulong(req.session_handle, "session_handle")?,
+                    priv_obj,
+                )
                 .map_err(hsm_err_to_status)?;
 
             self.audit(
@@ -1486,7 +1501,7 @@ impl HsmService for HsmServiceImpl {
                 let obj_lock = self
                     .hsm
                     .object_store()
-                    .get_object(object_handle)
+                    .get_object(slot_id, object_handle)
                     .map_err(hsm_err_to_status)?;
                 let obj = obj_lock.read();
                 if obj.slot_id != slot_id {
@@ -1496,7 +1511,7 @@ impl HsmService for HsmServiceImpl {
 
             self.hsm
                 .object_store()
-                .destroy_object(object_handle)
+                .destroy_object(slot_id, object_handle)
                 .map_err(hsm_err_to_status)?;
 
             // (#18) Audit object destruction
@@ -1539,11 +1554,10 @@ impl HsmService for HsmServiceImpl {
             let is_logged_in = !matches!(token.login_state(), LoginState::Public);
 
             // Scope to the session's slot to prevent cross-slot object access
-            let handles = self.hsm.object_store().find_objects_for_slot(
-                &template,
-                is_logged_in,
-                Some(slot_id),
-            );
+            let handles = self
+                .hsm
+                .object_store()
+                .find_objects(&template, is_logged_in, slot_id);
             let max = if req.max_count > 0 {
                 req.max_count as usize
             } else {
@@ -1585,7 +1599,7 @@ impl HsmService for HsmServiceImpl {
             let obj_lock = self
                 .hsm
                 .object_store()
-                .get_object(object_handle)
+                .get_object(slot_id, object_handle)
                 .map_err(hsm_err_to_status)?;
 
             let obj = obj_lock.read();
@@ -1678,7 +1692,7 @@ impl HsmService for HsmServiceImpl {
             let key_obj = self
                 .hsm
                 .object_store()
-                .get_object(key_handle)
+                .get_object(slot_id, key_handle)
                 .map_err(hsm_err_to_status)?;
             let key = key_obj.read();
 
@@ -1805,7 +1819,7 @@ impl HsmService for HsmServiceImpl {
             let key_obj = self
                 .hsm
                 .object_store()
-                .get_object(key_handle)
+                .get_object(slot_id, key_handle)
                 .map_err(hsm_err_to_status)?;
             let key = key_obj.read();
 
@@ -1967,7 +1981,7 @@ impl HsmService for HsmServiceImpl {
             let key_obj = self
                 .hsm
                 .object_store()
-                .get_object(key_handle)
+                .get_object(slot_id, key_handle)
                 .map_err(hsm_err_to_status)?;
             let key = key_obj.read();
 
@@ -2092,7 +2106,7 @@ impl HsmService for HsmServiceImpl {
             let key_obj = self
                 .hsm
                 .object_store()
-                .get_object(key_handle)
+                .get_object(slot_id, key_handle)
                 .map_err(hsm_err_to_status)?;
             let key = key_obj.read();
 
@@ -2304,7 +2318,7 @@ impl HsmService for HsmServiceImpl {
             let wrap_obj = self
                 .hsm
                 .object_store()
-                .get_object(wrapping_handle)
+                .get_object(slot_id, wrapping_handle)
                 .map_err(hsm_err_to_status)?;
             let wrap_key = wrap_obj.read();
             if wrap_key.slot_id != slot_id {
@@ -2319,7 +2333,7 @@ impl HsmService for HsmServiceImpl {
             let target_obj = self
                 .hsm
                 .object_store()
-                .get_object(key_handle)
+                .get_object(slot_id, key_handle)
                 .map_err(hsm_err_to_status)?;
             let target_key = target_obj.read();
             if target_key.slot_id != slot_id {
@@ -2408,7 +2422,7 @@ impl HsmService for HsmServiceImpl {
             let unwrap_obj = self
                 .hsm
                 .object_store()
-                .get_object(unwrapping_handle)
+                .get_object(slot_id, unwrapping_handle)
                 .map_err(hsm_err_to_status)?;
             let unwrap_key = unwrap_obj.read();
             if unwrap_key.slot_id != slot_id {
@@ -2482,7 +2496,11 @@ impl HsmService for HsmServiceImpl {
             let new_handle = self
                 .hsm
                 .object_store()
-                .insert_object(obj)
+                .insert_object(
+                    slot_id,
+                    to_ck_ulong(req.session_handle, "session_handle")?,
+                    obj,
+                )
                 .map_err(hsm_err_to_status)?;
 
             self.audit(
@@ -2541,7 +2559,7 @@ impl HsmService for HsmServiceImpl {
             let base_obj = self
                 .hsm
                 .object_store()
-                .get_object(base_handle)
+                .get_object(slot_id, base_handle)
                 .map_err(hsm_err_to_status)?;
             let base_key = base_obj.read();
             if base_key.slot_id != slot_id {
@@ -2689,6 +2707,7 @@ impl HsmService for HsmServiceImpl {
             let new_handle = store_derived_key(
                 &self.hsm,
                 slot_id,
+                to_ck_ulong(req.session_handle, "session_handle")?,
                 &derived_tpl,
                 derived_material,
                 &template,
@@ -2747,7 +2766,7 @@ impl HsmService for HsmServiceImpl {
             let pub_obj = self
                 .hsm
                 .object_store()
-                .get_object(pub_handle)
+                .get_object(slot_id, pub_handle)
                 .map_err(hsm_err_to_status)?;
             let pub_key = pub_obj.read();
 
@@ -2819,6 +2838,7 @@ impl HsmService for HsmServiceImpl {
             let new_handle = store_derived_key(
                 &self.hsm,
                 slot_id,
+                to_ck_ulong(req.session_handle, "session_handle")?,
                 &derived_tpl,
                 derived_material,
                 &template,
@@ -2878,7 +2898,7 @@ impl HsmService for HsmServiceImpl {
             let priv_obj = self
                 .hsm
                 .object_store()
-                .get_object(priv_handle)
+                .get_object(slot_id, priv_handle)
                 .map_err(hsm_err_to_status)?;
             let priv_key = priv_obj.read();
 
@@ -2956,6 +2976,7 @@ impl HsmService for HsmServiceImpl {
             let new_handle = store_derived_key(
                 &self.hsm,
                 slot_id,
+                to_ck_ulong(req.session_handle, "session_handle")?,
                 &derived_tpl,
                 derived_material,
                 &template,
@@ -2996,7 +3017,7 @@ impl HsmService for HsmServiceImpl {
             let src_obj = self
                 .hsm
                 .object_store()
-                .get_object(object_handle)
+                .get_object(slot_id, object_handle)
                 .map_err(hsm_err_to_status)?;
             let src = src_obj.read();
 
@@ -3070,7 +3091,11 @@ impl HsmService for HsmServiceImpl {
             let inserted_handle = self
                 .hsm
                 .object_store()
-                .insert_object(new_obj)
+                .insert_object(
+                    slot_id,
+                    to_ck_ulong(req.session_handle, "session_handle")?,
+                    new_obj,
+                )
                 .map_err(hsm_err_to_status)?;
 
             self.audit(
@@ -4167,6 +4192,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn session_objects_die_with_their_session() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let idle = open(&service, true).await;
+        let gen = |s| {
+            Request::new(GenerateKeyPairRequest {
+                session_handle: s,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_EC_KEY_PAIR_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                public_template: vec![attr(CKA_EC_PARAMS, P384_OID.to_vec())],
+                private_template: vec![],
+            })
+        };
+        service.generate_key_pair(gen(session)).await.expect("pair");
+        service.generate_key_pair(gen(idle)).await.expect("pair");
+        assert_eq!(service.hsm.object_store().objects_len(), 4);
+        service
+            .close_session(Request::new(CloseSessionRequest {
+                session_handle: session,
+            }))
+            .await
+            .expect("close");
+        assert_eq!(service.hsm.object_store().objects_len(), 2);
+        service.close_idle_sessions(std::time::Duration::ZERO);
+        assert_eq!(service.hsm.object_store().objects_len(), 0);
     }
 
     #[tokio::test]

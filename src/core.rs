@@ -389,7 +389,7 @@ impl HsmCore {
         // not close sessions or destroy objects.
         token.init_token(so_pin, label)?;
         self.session_manager.close_all_sessions(slot_id, &token);
-        self.object_store.clear();
+        self.object_store.clear(slot_id);
         self.object_store.clear_persist_key();
         crate::crypto::encrypt::force_reset_all_counters();
         crate::crypto::sign::clear_for_slot(slot_id as u64);
@@ -452,5 +452,12 @@ impl HsmCore {
         self.session_manager.cancel_sessions_for_slot(slot_id);
         self.object_store.clear_persist_key();
         Ok(())
+    }
+
+    /// PKCS#11 §5.6.2: destroy the session objects of every closed session.
+    /// Every front end calls this after closing sessions.
+    pub fn destroy_closed_session_objects(&self) {
+        self.object_store
+            .destroy_session_objects(|h| !self.session_manager.is_open(h));
     }
 }

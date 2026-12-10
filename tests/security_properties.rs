@@ -37,8 +37,8 @@ fn test_sensitive_cannot_be_reset_to_false() {
         (CKA_SENSITIVE, vec![0u8]),
         (CKA_VALUE, vec![0x42; 32]),
     ];
-    let handle = store.create_object(&template).unwrap();
-    let obj_ref = store.get_object(handle).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
+    let obj_ref = store.get_object(0, handle).unwrap();
     assert!(!obj_ref.read().sensitive);
 
     // FALSE -> TRUE is allowed...
@@ -64,8 +64,8 @@ fn test_extractable_cannot_be_set_back_to_true() {
         (CKA_EXTRACTABLE, vec![1u8]),
         (CKA_VALUE, vec![0x42; 32]),
     ];
-    let handle = store.create_object(&template).unwrap();
-    let obj_ref = store.get_object(handle).unwrap();
+    let handle = store.create_object(0, 0, &template).unwrap();
+    let obj_ref = store.get_object(0, handle).unwrap();
     assert!(obj_ref.read().extractable);
 
     // TRUE -> FALSE is allowed...
@@ -118,7 +118,7 @@ fn test_extra_attributes_size_limit_enforced() {
         (CKA_VALUE, vec![0x42; 32]),
         (0x8000_0001, oversized_value),
     ];
-    let result = store.create_object(&template);
+    let result = store.create_object(0, 0, &template);
     assert!(
         result.is_err(),
         "Extra attribute value > 8192 bytes must be rejected"
@@ -131,7 +131,7 @@ fn test_extra_attributes_size_limit_enforced() {
         (CKA_VALUE, vec![0x42; 32]),
         (0x8000_0001, boundary_value),
     ];
-    let result = store.create_object(&template_ok);
+    let result = store.create_object(0, 0, &template_ok);
     assert!(
         result.is_ok(),
         "Extra attribute value of exactly 8192 bytes should be accepted"
@@ -154,7 +154,7 @@ fn test_extra_attributes_count_limit_enforced() {
         let attr_type: CK_ATTRIBUTE_TYPE = 0x8000_0000 + i;
         template.push((attr_type, vec![0xCC; 16]));
     }
-    let result = store.create_object(&template);
+    let result = store.create_object(0, 0, &template);
     assert!(
         result.is_err(),
         "More than 64 extra attributes must be rejected"
@@ -169,7 +169,7 @@ fn test_extra_attributes_count_limit_enforced() {
         let attr_type: CK_ATTRIBUTE_TYPE = 0x8000_0000 + i;
         template_ok.push((attr_type, vec![0xDD; 16]));
     }
-    let result = store.create_object(&template_ok);
+    let result = store.create_object(0, 0, &template_ok);
     assert!(
         result.is_ok(),
         "Exactly 64 extra attributes should be accepted"
