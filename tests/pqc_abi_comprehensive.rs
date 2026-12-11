@@ -1078,6 +1078,23 @@ fn test_hybrid_ml_dsa_ecdsa_sign_verify() {
     // Step 7: Verify with hybrid mechanism
     let rv = verify_data(session, CKM_HYBRID_ML_DSA_ECDSA, ml_pub, data, &signature);
     assert_eq!(rv, CKR_OK, "Hybrid verify failed: 0x{:08X}", rv);
+
+    // The attached ECDSA scalar is key material: it cannot be swapped later,
+    // neither in place nor on a copy.
+    let other = [0x24u8; 32];
+    let mut swap = [CK_ATTRIBUTE {
+        attr_type: CKA_EC_POINT,
+        p_value: other.as_ptr() as CK_VOID_PTR,
+        value_len: other.len() as CK_ULONG,
+    }];
+    let rv = C_SetAttributeValue(session, ml_priv, swap.as_mut_ptr(), 1);
+    assert_eq!(rv, CKR_ATTRIBUTE_READ_ONLY, "hybrid ECDSA scalar replaced");
+    let mut copy: CK_OBJECT_HANDLE = 0;
+    let rv = C_CopyObject(session, ml_priv, swap.as_mut_ptr(), 1, &mut copy);
+    assert_eq!(
+        rv, CKR_ATTRIBUTE_READ_ONLY,
+        "copy swapped hybrid ECDSA scalar"
+    );
 }
 
 // ===========================================================================

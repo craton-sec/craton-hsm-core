@@ -720,6 +720,31 @@ fn forget_key_state(handle: CK_OBJECT_HANDLE, obj: &StoredObject) {
     crate::crypto::sign::evict_cached_keys(obj.slot_id as u64, handle as u64);
 }
 
+/// Attributes a copy template may not set (PKCS#11 §4.4): they inject key
+/// material, fake provenance, or shed the trust and re-auth rules of the
+/// source. Every front end's CopyObject uses this one list.
+pub fn copy_keeps(attr_type: CK_ATTRIBUTE_TYPE) -> bool {
+    matches!(
+        attr_type,
+        CKA_VALUE
+            | CKA_PRIVATE_EXPONENT
+            | CKA_PRIME_1
+            | CKA_PRIME_2
+            | CKA_EXPONENT_1
+            | CKA_EXPONENT_2
+            | CKA_COEFFICIENT
+            | CKA_PARAMETER_SET
+            // Holds the hybrid key's ECDSA scalar.
+            | CKA_EC_POINT
+            | CKA_LOCAL
+            | CKA_ALWAYS_SENSITIVE
+            | CKA_NEVER_EXTRACTABLE
+            | CKA_TRUSTED
+            | CKA_WRAP_WITH_TRUSTED
+            | CKA_ALWAYS_AUTHENTICATE
+    )
+}
+
 /// Apply an attribute value to an object during creation.
 ///
 /// **Security note**: this function must only be called during object

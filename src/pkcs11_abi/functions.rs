@@ -1865,6 +1865,13 @@ pub extern "C" fn C_SetAttributeValue(
                 // CKA_EC_POINT. The hybrid sign/verify paths look this up in
                 // `extra_attributes`, so allow it to be set on ML-DSA keys.
                 CKA_EC_POINT if obj.key_type == Some(CKK_ML_DSA) => {
+                    // On a private key this is the ECDSA scalar: key material,
+                    // so it is set once and never replaced.
+                    if obj.class == CKO_PRIVATE_KEY
+                        && obj.extra_attributes.contains_key(&CKA_EC_POINT)
+                    {
+                        return CKR_ATTRIBUTE_READ_ONLY;
+                    }
                     obj.extra_attributes
                         .insert(CKA_EC_POINT, crate::store::ec_point::decode(value).to_vec());
                 }
@@ -4994,24 +5001,8 @@ pub extern "C" fn C_CopyObject(
                             Err(rv) => return rv,
                         };
                     }
-                    // Reject security-relevant attributes that could be
-                    // used to inject key material or bypass access controls
-                    CKA_VALUE
-                    | CKA_PRIVATE_EXPONENT
-                    | CKA_PRIME_1
-                    | CKA_PRIME_2
-                    | CKA_EXPONENT_1
-                    | CKA_EXPONENT_2
-                    | CKA_COEFFICIENT
-                    | CKA_PARAMETER_SET
-                    | CKA_LOCAL
-                    | CKA_ALWAYS_SENSITIVE
-                    | CKA_NEVER_EXTRACTABLE
-                    // A copy must not shed the trust and re-auth rules of
-                    // its source (PKCS#11 §4.4).
-                    | CKA_TRUSTED
-                    | CKA_WRAP_WITH_TRUSTED
-                    | CKA_ALWAYS_AUTHENTICATE => {
+                    // Key material, provenance and trust stay as on the source.
+                    a if crate::store::attributes::copy_keeps(a) => {
                         return CKR_ATTRIBUTE_READ_ONLY;
                     }
                     // Store other attributes as extra
