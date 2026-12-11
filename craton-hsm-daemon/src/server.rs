@@ -3053,15 +3053,9 @@ impl HsmService for HsmServiceImpl {
             let template = proto_attrs_to_template(&req.template)?;
             for (attr_type, value) in &template {
                 // Same copy rules as C_CopyObject: identity and trust stay as they are.
-                if matches!(
-                    *attr_type,
-                    CKA_CLASS
-                        | CKA_KEY_TYPE
-                        | CKA_VALUE
-                        | CKA_TRUSTED
-                        | CKA_WRAP_WITH_TRUSTED
-                        | CKA_ALWAYS_AUTHENTICATE
-                ) {
+                if matches!(*attr_type, CKA_CLASS | CKA_KEY_TYPE)
+                    || craton_hsm::store::attributes::copy_keeps(*attr_type)
+                {
                     return Err(Status::permission_denied(
                         "Attribute cannot be changed on copy",
                     ));
@@ -4317,6 +4311,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn copy_cannot_inject_key_material() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let resp = service
+            .generate_key_pair(Request::new(GenerateKeyPairRequest {
+                session_handle: session,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_EC_KEY_PAIR_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                public_template: vec![attr(CKA_EC_PARAMS, P384_OID.to_vec())],
+                private_template: vec![],
+            }))
+            .await
+            .expect("generate_key_pair")
+            .into_inner();
+        for t in [CKA_PRIVATE_EXPONENT, CKA_EC_POINT, CKA_NEVER_EXTRACTABLE] {
+            let err = service
+                .copy_object(Request::new(CopyObjectRequest {
+                    session_handle: session,
+                    object_handle: resp.private_key_handle,
+                    template: vec![attr(t, vec![1; 32])],
+                }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::PermissionDenied, "attr {t:#x}");
+        }
     }
 
     #[tokio::test]
