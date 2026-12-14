@@ -362,6 +362,15 @@ pub struct AuditLog {
 /// Global weak reference to the active audit log, allowing `Drop` implementations
 /// (like `RawKeyMaterial`) to record zeroization events without holding a direct
 /// reference to the HSM core or audit log.
+/// Most callers treat `record` as fire-and-forget, so an audit outage would
+/// otherwise go unseen. The first dropped record is reported at error level.
+fn report_audit_outage(reason: &str) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if !REPORTED.swap(true, Ordering::Relaxed) {
+        tracing::error!("audit records are being dropped: {reason}; operations continue unaudited");
+    }
+}
+
 static GLOBAL_AUDIT_LOG: parking_lot::RwLock<Option<std::sync::Weak<AuditLog>>> =
     parking_lot::RwLock::new(None);
 
@@ -1460,6 +1469,7 @@ impl AuditLog {
     ) -> crate::error::HsmResult<()> {
         // Fast-path rejection via atomic flag — no lock needed.
         if self.tamper_flag.load(Ordering::Acquire) {
+            report_audit_outage("audit chain tamper previously detected");
             return Err(crate::error::HsmError::AuditChainBroken(
                 "refusing to record: audit chain tamper previously detected".to_string(),
             ));
@@ -1477,7 +1487,10 @@ impl AuditLog {
                     key_id,
                     done,
                 })
-                .map_err(|_| crate::error::HsmError::GeneralError)?;
+                .map_err(|_| {
+                    report_audit_outage("audit worker is gone");
+                    crate::error::HsmError::GeneralError
+                })?;
         }
 
         Ok(())
