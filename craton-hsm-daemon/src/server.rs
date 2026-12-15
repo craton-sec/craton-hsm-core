@@ -2361,6 +2361,7 @@ impl HsmService for HsmServiceImpl {
                     wrapping_material,
                     key_material,
                     fips_mode,
+                    mech_type == CKM_AES_KEY_WRAP_KWP,
                 )
                 .map_err(hsm_err_to_status)?,
                 _ => return Err(Status::invalid_argument("Unsupported wrapping mechanism")),
@@ -2447,6 +2448,7 @@ impl HsmService for HsmServiceImpl {
                         unwrapping_material,
                         &req.wrapped_key,
                         fips_mode,
+                        mech_type == CKM_AES_KEY_WRAP_KWP,
                     )
                     .map_err(hsm_err_to_status)?
                 }

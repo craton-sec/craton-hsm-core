@@ -399,8 +399,8 @@ impl ConditionalSelfTest {
     fn kat_aes_key_wrap(&self, backend: &dyn CryptoBackend) -> HsmResult<()> {
         let wrapping_key = [0x42u8; 32];
         let key_to_wrap = [0x55u8; 32]; // Must be multiple of 8 and >= 16
-        let wrapped = backend.aes_key_wrap(&wrapping_key, &key_to_wrap, false)?;
-        let unwrapped = backend.aes_key_unwrap(&wrapping_key, &wrapped, false)?;
+        let wrapped = backend.aes_key_wrap(&wrapping_key, &key_to_wrap, false, false)?;
+        let unwrapped = backend.aes_key_unwrap(&wrapping_key, &wrapped, false, false)?;
         if unwrapped != key_to_wrap {
             return Err(HsmError::GeneralError);
         }

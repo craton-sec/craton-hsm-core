@@ -442,7 +442,7 @@ pub trait CryptoBackend: Send + Sync {
     fn create_hasher(&self, mechanism: CK_MECHANISM_TYPE) -> HsmResult<Box<dyn DigestAccumulator>>;
 
     // ========================================================================
-    // Key wrap/unwrap
+    // Key wrap/unwrap: RFC 3394, or RFC 5649 (KWP) when `padded`.
     // ========================================================================
 
     fn aes_key_wrap(
@@ -450,12 +450,14 @@ pub trait CryptoBackend: Send + Sync {
         wrapping_key: &[u8],
         key_to_wrap: &[u8],
         fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>>;
     fn aes_key_unwrap(
         &self,
         wrapping_key: &[u8],
         wrapped_key: &[u8],
         fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>>;
 
     // ========================================================================

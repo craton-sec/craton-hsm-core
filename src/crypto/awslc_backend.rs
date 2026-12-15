@@ -9,7 +9,7 @@
 use aws_lc_rs::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM},
     agreement, cipher, digest,
-    key_wrap::{self, KeyEncryptionKey, KeyWrap},
+    key_wrap::{self, AesBlockCipher, KeyEncryptionKey, KeyWrap, KeyWrapPadded},
     rand as awslc_rand, rsa as awslc_rsa,
     signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
 };
@@ -878,24 +878,24 @@ impl CryptoBackend for AwsLcBackend {
         wrapping_key: &[u8],
         key_to_wrap: &[u8],
         _fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>> {
-        if key_to_wrap.len() % 8 != 0 || key_to_wrap.len() < 16 {
+        let len_ok = if padded {
+            !key_to_wrap.is_empty()
+        } else {
+            key_to_wrap.len() % 8 == 0 && key_to_wrap.len() >= 16
+        };
+        if !len_ok {
             return Err(HsmError::DataLenRange);
         }
-
-        let kw_alg = match wrapping_key.len() {
-            16 => &key_wrap::AES_128,
-            32 => &key_wrap::AES_256,
-            _ => return Err(HsmError::KeySizeRange),
-        };
-
-        let kek =
-            KeyEncryptionKey::new(kw_alg, wrapping_key).map_err(|_| HsmError::KeySizeRange)?;
-
-        let mut output = vec![0u8; key_to_wrap.len() + 8];
-        let result = kek
-            .wrap(key_to_wrap, &mut output)
-            .map_err(|_| HsmError::GeneralError)?;
+        let kek = aws_kek(wrapping_key)?;
+        let mut output = vec![0u8; key_to_wrap.len() + 15];
+        let result = if padded {
+            kek.wrap_with_padding(key_to_wrap, &mut output)
+        } else {
+            kek.wrap(key_to_wrap, &mut output)
+        }
+        .map_err(|_| HsmError::GeneralError)?;
         Ok(result.to_vec())
     }
 
@@ -904,24 +904,20 @@ impl CryptoBackend for AwsLcBackend {
         wrapping_key: &[u8],
         wrapped_key: &[u8],
         _fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>> {
-        if wrapped_key.len() % 8 != 0 || wrapped_key.len() < 24 {
+        let min = if padded { 16 } else { 24 };
+        if wrapped_key.len() % 8 != 0 || wrapped_key.len() < min {
             return Err(HsmError::DataLenRange);
         }
-
-        let kw_alg = match wrapping_key.len() {
-            16 => &key_wrap::AES_128,
-            32 => &key_wrap::AES_256,
-            _ => return Err(HsmError::KeySizeRange),
-        };
-
-        let kek =
-            KeyEncryptionKey::new(kw_alg, wrapping_key).map_err(|_| HsmError::KeySizeRange)?;
-
-        let mut output = vec![0u8; wrapped_key.len() - 8];
-        let result = kek
-            .unwrap(wrapped_key, &mut output)
-            .map_err(|_| HsmError::EncryptedDataInvalid)?;
+        let kek = aws_kek(wrapping_key)?;
+        let mut output = zeroize::Zeroizing::new(vec![0u8; wrapped_key.len()]);
+        let result = if padded {
+            kek.unwrap_with_padding(wrapped_key, &mut output)
+        } else {
+            kek.unwrap(wrapped_key, &mut output)
+        }
+        .map_err(|_| HsmError::EncryptedDataInvalid)?;
         Ok(result.to_vec())
     }
 
@@ -1251,4 +1247,13 @@ impl DigestAccumulator for AwsLcHasher {
     fn output_len(&self) -> usize {
         self.output_len
     }
+}
+
+fn aws_kek(wrapping_key: &[u8]) -> HsmResult<KeyEncryptionKey<AesBlockCipher>> {
+    let kw_alg = match wrapping_key.len() {
+        16 => &key_wrap::AES_128,
+        32 => &key_wrap::AES_256,
+        _ => return Err(HsmError::KeySizeRange),
+    };
+    KeyEncryptionKey::new(kw_alg, wrapping_key).map_err(|_| HsmError::KeySizeRange)
 }
