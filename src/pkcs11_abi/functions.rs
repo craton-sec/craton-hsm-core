@@ -7728,6 +7728,7 @@ pub extern "C" fn C_WrapKey(
             &wk_bytes,
             &key_bytes,
             hsm.algorithm_config.fips_approved_only,
+            mechanism == CKM_AES_KEY_WRAP_KWP,
         ) {
             Ok(w) => w,
             Err(e) => return err_to_rv(e),
@@ -7847,6 +7848,7 @@ pub extern "C" fn C_UnwrapKey(
             &uk_bytes,
             wrapped_data,
             hsm.algorithm_config.fips_approved_only,
+            mechanism == CKM_AES_KEY_WRAP_KWP,
         ) {
             Ok(u) => u,
             Err(e) => return err_to_rv(e),

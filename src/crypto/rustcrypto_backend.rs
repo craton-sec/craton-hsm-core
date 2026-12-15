@@ -521,8 +521,9 @@ impl CryptoBackend for RustCryptoBackend {
         wrapping_key: &[u8],
         key_to_wrap: &[u8],
         fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>> {
-        super::wrap::aes_key_wrap(wrapping_key, key_to_wrap, fips_mode)
+        super::wrap::aes_key_wrap(wrapping_key, key_to_wrap, fips_mode, padded)
     }
 
     fn aes_key_unwrap(
@@ -530,8 +531,9 @@ impl CryptoBackend for RustCryptoBackend {
         wrapping_key: &[u8],
         wrapped_key: &[u8],
         fips_mode: bool,
+        padded: bool,
     ) -> HsmResult<Vec<u8>> {
-        super::wrap::aes_key_unwrap(wrapping_key, wrapped_key, fips_mode)
+        super::wrap::aes_key_unwrap(wrapping_key, wrapped_key, fips_mode, padded)
     }
 
     // ========================================================================
