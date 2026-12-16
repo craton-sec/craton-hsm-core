@@ -284,6 +284,7 @@ pub unsafe fn resolve<T>(name: &[u8]) -> Option<Symbol<'static, T>> {
 /// Helper: call a resolved function or return CKR_FUNCTION_NOT_SUPPORTED (0x54).
 pub const CKR_FUNCTION_NOT_SUPPORTED: CK_RV = 0x54;
 pub const CKR_GENERAL_ERROR: CK_RV = 0x05;
+pub const CKR_ARGUMENTS_BAD: CK_RV = 0x07;
 
 #[cfg(test)]
 mod tests {
