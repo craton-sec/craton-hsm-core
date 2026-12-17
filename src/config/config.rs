@@ -613,7 +613,12 @@ impl HsmConfig {
             .output();
         if let Ok(output) = output {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let stdout_upper = stdout.to_uppercase();
+            // icacls echoes the path before the first ACE; drop it so a path
+            // like C:\Users\... does not read as a grant to USERS.
+            let stdout_upper =
+                stdout
+                    .to_uppercase()
+                    .replacen(&canonical.to_string_lossy().to_uppercase(), "", 1);
             // Reject if Everyone, Users, or Authenticated Users have write/full access.
             let dangerous_principals =
                 ["EVERYONE", "USERS", "AUTHENTICATED USERS", "BUILTIN\\USERS"];
@@ -914,6 +919,25 @@ impl HsmConfig {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// icacls prints the file path before the first ACE, and a path under
+    /// C:\Users must not read as a grant to the USERS group.
+    #[cfg(windows)]
+    #[test]
+    fn owner_only_config_in_user_profile_loads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("craton_hsm.toml");
+        std::fs::write(
+            &path,
+            "[token]
+label = 'acl'
+",
+        )
+        .unwrap();
+        crate::store::encrypted_store::set_restrictive_permissions(&path).unwrap();
+        let config = HsmConfig::load_from_path(path.to_str().unwrap()).expect("load");
+        assert_eq!(config.token.label, "acl");
+    }
 
     #[test]
     fn several_slots_cannot_share_one_object_store() {
