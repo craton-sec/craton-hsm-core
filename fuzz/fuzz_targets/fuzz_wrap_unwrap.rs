@@ -11,38 +11,17 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::Once;
+
+mod common;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 fn cleanup_sessions() {
     let _ = functions::C_CloseAllSessions(0);
-}
-
-/// FIX #3: Extract a fuzz-derived PIN from data.
-fn extract_fuzz_pin(data: &[u8]) -> (*mut u8, CK_ULONG, usize) {
-    if data.is_empty() {
-        return (std::ptr::null_mut(), 0, 0);
-    }
-    let pin_len = (data[0] as usize) % 65;
-    let consumed = 1 + pin_len.min(data.len() - 1);
-    let actual_pin = &data[1..consumed];
-    if actual_pin.is_empty() {
-        (std::ptr::null_mut(), 0, consumed)
-    } else {
-        (actual_pin.as_ptr() as *mut u8, actual_pin.len() as CK_ULONG, consumed)
-    }
 }
 
 fn open_rw_session() -> Option<CK_SESSION_HANDLE> {
@@ -57,8 +36,7 @@ fn open_rw_session() -> Option<CK_SESSION_HANDLE> {
     if rv != CKR_OK {
         return None;
     }
-    let pin = b"1234";
-    let _ = functions::C_Login(session, CKU_USER, pin.as_ptr() as *mut _, pin.len() as CK_ULONG);
+    let _ = common::login_user(session);
     Some(session)
 }
 
@@ -220,6 +198,7 @@ fn fuzz_wrap_valid_key(data: &[u8]) {
     // Use AES-GCM mechanism with fuzz-controlled parameters
     let param_len = (data[0] as usize % 32).min(data.len() - 1);
     let params = &data[1..1 + param_len];
+    let params = common::no_pointer_struct(params);
 
     let mut mechanism = CK_MECHANISM {
         mechanism: CKM_AES_GCM,
@@ -325,6 +304,7 @@ fn fuzz_wrap_non_extractable(data: &[u8]) {
     // FIX #13: Use fuzz data for mechanism parameters instead of ignoring it
     let param_len = if data.is_empty() { 0 } else { (data[0] as usize % 32).min(data.len().saturating_sub(1)) };
     let params = if param_len > 0 { &data[1..1 + param_len] } else { &[] as &[u8] };
+    let params = common::no_pointer_struct(params);
 
     let mut mechanism = CK_MECHANISM {
         mechanism: CKM_AES_GCM,

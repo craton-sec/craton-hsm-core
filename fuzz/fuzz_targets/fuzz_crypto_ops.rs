@@ -216,7 +216,7 @@ fn fuzz_rsa_pkcs1v15_verify_random(data: &[u8]) {
 
     // Split fuzz data into modulus, exponent, message, signature
     let payload = &data[1..];
-    let mod_len = (payload[0] as usize % 64).min(payload.len().saturating_sub(4));
+    let mod_len = (256 + payload[0] as usize).min(payload.len().saturating_sub(4));
     if mod_len + 3 >= payload.len() {
         return;
     }
@@ -270,7 +270,7 @@ fn fuzz_rsa_oaep_roundtrip(data: &[u8]) {
     };
 
     let payload = &data[1..];
-    let mod_len = (payload[0] as usize % 128).min(payload.len().saturating_sub(4));
+    let mod_len = (256 + payload[0] as usize).min(payload.len().saturating_sub(4));
     if mod_len + 2 >= payload.len() {
         return;
     }

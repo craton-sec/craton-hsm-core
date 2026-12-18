@@ -13,20 +13,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::Once;
+
+mod common;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 /// Clean up all sessions on slot 0 to prevent state leaking between iterations.
 fn cleanup_sessions() {
@@ -95,7 +89,7 @@ fn fuzz_operation_after_final(data: &[u8]) {
 
     // FIX: Use fuzz-derived PIN instead of hardcoded "1234"
     let (pin_ptr, pin_len, offset) = extract_fuzz_pin(data);
-    let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+    let _ = common::login_fuzzed(session, pin_ptr, pin_len);
     let payload = &data[offset.min(data.len())..];
 
     // Try DigestInit + DigestFinal + Digest (should fail gracefully)
@@ -167,7 +161,7 @@ fn fuzz_double_init(data: &[u8]) {
 
     // FIX: Use fuzz-derived PIN
     let (pin_ptr, pin_len, _) = extract_fuzz_pin(&data[1..]);
-    let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+    let _ = common::login_fuzzed(session, pin_ptr, pin_len);
 
     let mech_type = match data[0] % 3 {
         0 => CKM_SHA256,
@@ -259,7 +253,7 @@ fn fuzz_login_logout_interleave(data: &[u8]) {
                 let remaining = &data[offset..];
                 let (pin_ptr, pin_len, consumed) = extract_fuzz_pin(remaining);
                 offset += consumed;
-                let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+                let _ = common::login_fuzzed(session, pin_ptr, pin_len);
             }
             1 => {
                 // FIX: Login with fuzz-derived PIN (exercises PIN length edge cases,
@@ -267,7 +261,7 @@ fn fuzz_login_logout_interleave(data: &[u8]) {
                 let remaining = &data[offset..];
                 let (pin_ptr, pin_len, consumed) = extract_fuzz_pin(remaining);
                 offset += consumed;
-                let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+                let _ = common::login_fuzzed(session, pin_ptr, pin_len);
             }
             2 => {
                 // Logout

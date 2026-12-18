@@ -11,6 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 
 [dependencies.craton_hsm]
+package = "craton-hsm"
 path = ".."
 
 # Prevent this from interfering with workspaces
