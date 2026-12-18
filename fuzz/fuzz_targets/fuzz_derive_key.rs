@@ -12,38 +12,17 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::Once;
+
+mod common;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 fn cleanup_sessions() {
     let _ = functions::C_CloseAllSessions(0);
-}
-
-/// FIX #3: Extract a fuzz-derived PIN from data.
-fn extract_fuzz_pin(data: &[u8]) -> (*mut u8, CK_ULONG, usize) {
-    if data.is_empty() {
-        return (std::ptr::null_mut(), 0, 0);
-    }
-    let pin_len = (data[0] as usize) % 65;
-    let consumed = 1 + pin_len.min(data.len() - 1);
-    let actual_pin = &data[1..consumed];
-    if actual_pin.is_empty() {
-        (std::ptr::null_mut(), 0, consumed)
-    } else {
-        (actual_pin.as_ptr() as *mut u8, actual_pin.len() as CK_ULONG, consumed)
-    }
 }
 
 fn open_rw_session() -> Option<CK_SESSION_HANDLE> {
@@ -58,8 +37,7 @@ fn open_rw_session() -> Option<CK_SESSION_HANDLE> {
     if rv != CKR_OK {
         return None;
     }
-    let pin = b"1234";
-    let _ = functions::C_Login(session, CKU_USER, pin.as_ptr() as *mut _, pin.len() as CK_ULONG);
+    let _ = common::login_user(session);
     Some(session)
 }
 
@@ -169,6 +147,7 @@ fn fuzz_derive_ecdh_random_params(data: &[u8]) {
     // ECDH derive with fuzz-controlled "peer public key" parameter
     let param_len = (data[0] as usize % 128).min(data.len() - 1);
     let params = &data[1..1 + param_len];
+    let params = common::no_pointer_struct(params);
 
     let mut derive_mechanism = CK_MECHANISM {
         mechanism: CKM_ECDH1_DERIVE,
@@ -232,6 +211,7 @@ fn fuzz_derive_random_mechanism(data: &[u8]) {
     ]) as CK_MECHANISM_TYPE;
 
     let param_data = &data[8..];
+    let param_data = common::no_pointer_struct(param_data);
 
     let mut mechanism = CK_MECHANISM {
         mechanism: mech_type,

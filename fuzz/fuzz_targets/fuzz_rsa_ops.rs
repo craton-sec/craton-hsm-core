@@ -17,20 +17,15 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::{Once, OnceLock};
+
+mod common;
+use std::sync::OnceLock;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 fn cleanup_sessions() {
     let _ = functions::C_CloseAllSessions(0);
@@ -49,8 +44,7 @@ fn open_rw_session() -> Option<CK_SESSION_HANDLE> {
     if rv != CKR_OK {
         return None;
     }
-    let pin = b"1234";
-    let _ = functions::C_Login(session, CKU_USER, pin.as_ptr() as *mut _, pin.len() as CK_ULONG);
+    let _ = common::login_user(session);
     Some(session)
 }
 
@@ -367,6 +361,7 @@ fn fuzz_rsa_sign_verify_pss(data: &[u8]) {
     // PSS mechanism — fuzz the parameter bytes
     let param_len = (data[0] as usize % 64).min(data.len() - 1);
     let params = &data[1..1 + param_len];
+    let params = common::no_pointer_struct(params);
 
     let mut mechanism = CK_MECHANISM {
         mechanism: CKM_RSA_PKCS_PSS,
@@ -414,6 +409,7 @@ fn fuzz_rsa_encrypt_decrypt_oaep(data: &[u8]) {
     // OAEP mechanism with fuzz-controlled parameters
     let param_len = (data[0] as usize % 64).min(data.len() - 1);
     let params = &data[1..1 + param_len];
+    let params = common::no_pointer_struct(params);
     let plaintext = &data[1 + param_len..];
 
     let mut mechanism = CK_MECHANISM {

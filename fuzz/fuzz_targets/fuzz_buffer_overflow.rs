@@ -12,20 +12,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::Once;
+
+mod common;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 /// Clean up all sessions to prevent state leaking between iterations.
 fn cleanup_sessions() {
@@ -93,7 +87,7 @@ fn fuzz_get_attribute_value_lengths(data: &[u8]) {
 
     // FIX #3: Use fuzz-derived PIN for login
     let (pin_ptr, pin_len, _) = extract_fuzz_pin(data);
-    let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+    let _ = common::login_fuzzed(session, pin_ptr, pin_len);
 
     // First create an object so we have a valid handle
     let class_val: CK_ULONG = CKO_SECRET_KEY;
@@ -279,7 +273,7 @@ fn fuzz_two_call_pattern_mismatch(data: &[u8]) {
 
     // FIX #3: Use fuzz-derived PIN
     let (pin_ptr, pin_len, _) = extract_fuzz_pin(data);
-    let _ = functions::C_Login(session, CKU_USER, pin_ptr, pin_len);
+    let _ = common::login_fuzzed(session, pin_ptr, pin_len);
 
     let mut mechanism = CK_MECHANISM {
         mechanism: CKM_SHA256,

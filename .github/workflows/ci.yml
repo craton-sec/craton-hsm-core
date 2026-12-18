@@ -238,6 +238,28 @@ jobs:
           -A deprecated -A clippy::incompatible_msrv
           -A clippy::not_unsafe_ptr_arg_deref
 
+  # ── Fuzz targets: compile gate (they live outside the workspace) ──
+  fuzz-build:
+    name: Fuzz Targets Build
+    needs: fmt-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2
+        with:
+          workspaces: fuzz
+
+      - name: Check every fuzz target compiles
+        # `check` needs no libFuzzer runtime; `cargo fuzz build` does the link.
+        run: cargo check --locked --manifest-path fuzz/Cargo.toml --bins
+
   # ── Semver Checks: catch accidental breaking changes ──
   semver-checks:
     name: Semver Compliance

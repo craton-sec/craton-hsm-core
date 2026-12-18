@@ -72,7 +72,7 @@ fn fuzz_read_random_attributes(data: &[u8]) {
         return;
     }
 
-    let obj = StoredObject::new(1, CKO_SECRET_KEY);
+    let obj = populated_object();
 
     let mut offset = 0;
     while offset + 8 <= data.len() {
@@ -93,7 +93,7 @@ fn fuzz_template_matching(data: &[u8]) {
         return;
     }
 
-    let obj = StoredObject::new(1, CKO_SECRET_KEY);
+    let obj = populated_object();
 
     let mut template: Vec<(CK_ATTRIBUTE_TYPE, Vec<u8>)> = Vec::new();
     let mut offset = 0;
@@ -118,4 +118,29 @@ fn fuzz_template_matching(data: &[u8]) {
 
     // Should never panic
     let _ = obj.matches_template(&template);
+}
+
+/// A key object with every common attribute set; an empty object would only
+/// ever exercise the "attribute absent" paths.
+fn populated_object() -> StoredObject {
+    let store = ObjectStore::new();
+    let template = [
+        (CKA_CLASS, CKO_SECRET_KEY.to_ne_bytes().to_vec()),
+        (CKA_KEY_TYPE, CKK_AES.to_ne_bytes().to_vec()),
+        (CKA_VALUE, vec![0x5A; 32]),
+        (CKA_LABEL, b"fuzz-key".to_vec()),
+        (CKA_ID, vec![1, 2, 3, 4]),
+        (CKA_TOKEN, vec![0]),
+        (CKA_PRIVATE, vec![1]),
+        (CKA_SENSITIVE, vec![0]),
+        (CKA_EXTRACTABLE, vec![1]),
+        (CKA_ENCRYPT, vec![1]),
+        (CKA_DECRYPT, vec![1]),
+        (CKA_WRAP, vec![1]),
+        (CKA_START_DATE, b"20260101".to_vec()),
+        (CKA_END_DATE, b"20990101".to_vec()),
+    ];
+    let handle = store.create_object(0, 0, &template).expect("populated object");
+    let obj = store.get_object(0, handle).expect("object").read().clone();
+    obj
 }

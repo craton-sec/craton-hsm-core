@@ -12,20 +12,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use std::sync::Once;
+
+mod common;
 
 use craton_hsm::pkcs11_abi::constants::*;
 use craton_hsm::pkcs11_abi::functions;
 use craton_hsm::pkcs11_abi::types::*;
 
-static INIT: Once = Once::new();
-
-fn ensure_init() {
-    INIT.call_once(|| {
-        let rv = functions::C_Initialize(std::ptr::null_mut());
-        assert!(rv == CKR_OK || rv == CKR_CRYPTOKI_ALREADY_INITIALIZED);
-    });
-}
+use common::ensure_init;
 
 fn cleanup_sessions() {
     let _ = functions::C_CloseAllSessions(0);
@@ -62,6 +56,9 @@ fn fuzz_init_token_random_pin(data: &[u8]) {
     // Fuzz-derived PIN
     let pin_len = (data[0] as usize % 128).min(data.len() - 1);
     let pin = &data[1..1 + pin_len];
+    // A well-formed wrong SO PIN only reaches the hash compare and starts the
+    // init backoff, which would block every later C_InitToken in this run.
+    let pin = if (8..=64).contains(&pin.len()) { common::SO_PIN } else { pin };
 
     // Fixed label (32 bytes, padded with spaces per PKCS#11 spec)
     let mut label = [0x20u8; 32]; // Space-padded
@@ -87,7 +84,7 @@ fn fuzz_init_token_random_label(data: &[u8]) {
         return;
     }
 
-    let so_pin = b"12345678";
+    let so_pin = common::SO_PIN;
 
     // Fuzz-derived label — could be shorter or longer than 32 bytes,
     // contain null bytes, non-UTF-8 sequences, etc.
@@ -122,7 +119,7 @@ fn fuzz_init_token_null_pointers(data: &[u8]) {
         }
         1 => {
             // Null label — must fail
-            let pin = b"12345678";
+            let pin = common::SO_PIN;
             let rv = functions::C_InitToken(
                 0,
                 pin.as_ptr() as *mut _,
@@ -138,7 +135,7 @@ fn fuzz_init_token_null_pointers(data: &[u8]) {
         }
         3 => {
             // Invalid slot ID — must fail
-            let pin = b"12345678";
+            let pin = common::SO_PIN;
             let mut label = [0x20u8; 32];
             let rv = functions::C_InitToken(
                 0xFFFFFFFF,
@@ -159,7 +156,7 @@ fn fuzz_init_pin_after_token(data: &[u8]) {
     }
 
     // First reinitialize the token with known SO PIN
-    let so_pin = b"12345678";
+    let so_pin = common::SO_PIN;
     let mut label = [0x20u8; 32];
     let label_text = b"fuzz-token";
     label[..label_text.len()].copy_from_slice(label_text);
