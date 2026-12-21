@@ -25,5 +25,5 @@ Craton HSM has been deployed as {{ .Release.Name }}.
   NetworkPolicy is active — client pods must have the label:
     craton-hsm-client: "true"
 
-  Security configuration is stored in Secret:
-    {{ include "craton-hsm.fullname" . }}-security
+  PIN policy (config.pinMinLength, pinMaxLength, maxFailedLogins) is in the
+  [security] section of ConfigMap {{ include "craton-hsm.fullname" . }}-config.

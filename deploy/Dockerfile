@@ -56,7 +56,6 @@ RUN cargo build --release --workspace --lib --locked 2>&1 \
 COPY src/ src/
 COPY craton-hsm-daemon/ craton-hsm-daemon/
 COPY tools/ tools/
-COPY craton_hsm.toml craton_hsm.toml
 
 # Invalidate the build cache for our own crates
 RUN touch src/lib.rs craton-hsm-daemon/src/main.rs craton-hsm-daemon/build.rs \
@@ -66,24 +65,7 @@ RUN touch src/lib.rs craton-hsm-daemon/src/main.rs craton-hsm-daemon/build.rs \
 RUN cargo build --release --workspace --locked
 
 # Verify POST self-tests pass during build
-RUN cargo test --release -p craton_hsm -- crypto::self_test
-
-# Download grpc-health-probe for Docker HEALTHCHECK (not needed in K8s which has native gRPC probes)
-# Integrity is verified against the release checksums.txt published alongside the binary.
-ARG GRPC_HEALTH_PROBE_VERSION=v0.4.28
-RUN ARCH=$(dpkg --print-architecture) && \
-    BINARY="grpc_health_probe-linux-${ARCH}" && \
-    curl -fsSL -o /usr/local/bin/grpc_health_probe \
-      "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/${BINARY}" && \
-    curl -fsSL -o /tmp/checksums.txt \
-      "https://github.com/grpc-ecosystem/grpc-health-probe/releases/download/${GRPC_HEALTH_PROBE_VERSION}/checksums.txt" && \
-    EXPECTED=$(grep "${BINARY}" /tmp/checksums.txt | awk '{print $1}') && \
-    ACTUAL=$(sha256sum /usr/local/bin/grpc_health_probe | awk '{print $1}') && \
-    if [ "$EXPECTED" != "$ACTUAL" ]; then \
-      echo "FATAL: grpc_health_probe checksum mismatch (expected ${EXPECTED}, got ${ACTUAL})" >&2; exit 1; \
-    fi && \
-    rm -f /tmp/checksums.txt && \
-    chmod +x /usr/local/bin/grpc_health_probe
+RUN cargo test --release -p craton-hsm --lib -- crypto::self_test
 
 # ── Stage 2: Runtime ────────────────────────────────────────────────────────
 # Distroless: no shell, no package manager, minimal attack surface.
@@ -94,7 +76,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:acf6c2ff1cfd0e2e6e1df529e918c0
 
 LABEL org.opencontainers.image.title="Craton HSM" \
       org.opencontainers.image.description="PKCS#11 v3.0 Software HSM with post-quantum support" \
-      org.opencontainers.image.version="0.9.1" \
+      org.opencontainers.image.version="0.11.5" \
       org.opencontainers.image.vendor="Craton HSM" \
       org.opencontainers.image.licenses="Apache-2.0"
 
@@ -105,22 +87,18 @@ COPY --from=builder /build/target/release/craton-hsm-admin  /usr/local/bin/
 # Copy the shared library (useful if a sidecar app needs PKCS#11 via dlopen)
 COPY --from=builder /build/target/release/libcraton_hsm.so /usr/local/lib/
 
-# Default config location (overridden by volume mount in production)
-COPY --from=builder /build/craton_hsm.toml /etc/craton_hsm/craton_hsm.toml
-
-# Copy grpc-health-probe for Docker HEALTHCHECK
-COPY --from=builder /usr/local/bin/grpc_health_probe /usr/local/bin/
-
 # gRPC listen port
 EXPOSE 5696
 
-# Docker HEALTHCHECK for standalone (non-K8s) deployments.
-# In K8s, native gRPC probes in the Deployment spec take precedence.
+# Docker HEALTHCHECK for standalone (non-K8s) deployments: a TCP connect
+# from the daemon binary itself (the image has no shell, and the TLS-only
+# gRPC endpoint has no grpc.health.v1 service for a gRPC probe to call).
 HEALTHCHECK --interval=20s --timeout=3s --start-period=15s --retries=3 \
-  CMD ["/usr/local/bin/grpc_health_probe", "-addr=:5696"]
+  CMD ["/usr/local/bin/craton-hsm-daemon", "--health-check", "127.0.0.1:5696"]
 
 # Run as non-root (UID 65534 from distroless:nonroot)
 USER nonroot
 
 ENTRYPOINT ["/usr/local/bin/craton-hsm-daemon"]
+# The config is not baked in: mount it here (see the Run line at the top).
 CMD ["/etc/craton_hsm/craton_hsm.toml"]

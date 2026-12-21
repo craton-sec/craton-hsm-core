@@ -43,8 +43,33 @@ fn spawn_idle_session_sweep(service: Arc<server::HsmServiceImpl>, idle: Duration
     });
 }
 
+/// `craton-hsm-daemon --health-check ADDR`: exit 0 when ADDR accepts a TCP
+/// connection. Container probes use it: the image has no shell or probe
+/// binary, and the TLS-only gRPC endpoint has no grpc.health.v1 service.
+fn health_check(addr: &str) -> i32 {
+    use std::net::ToSocketAddrs;
+    let timeout = std::time::Duration::from_secs(2);
+    let up = addr
+        .to_socket_addrs()
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|a| std::net::TcpStream::connect_timeout(&a, timeout).is_ok());
+    if up {
+        0
+    } else {
+        1
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--health-check") {
+        let addr = std::env::args()
+            .nth(2)
+            .unwrap_or_else(|| "127.0.0.1:5696".into());
+        std::process::exit(health_check(&addr));
+    }
     // Install the default rustls CryptoProvider before any TLS operations.
     // Both `ring` and `aws-lc-rs` features are enabled; we must choose one explicitly.
     rustls::crypto::ring::default_provider()
@@ -496,6 +521,16 @@ fn init_tracing(format: LogFormat) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_check_reports_whether_the_port_accepts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        assert_eq!(health_check(&addr), 0);
+        drop(listener);
+        assert_ne!(health_check(&addr), 0);
+        assert_ne!(health_check("not an address"), 0);
+    }
 
     #[test]
     fn classify_default_is_text() {
