@@ -16,6 +16,11 @@ data:
     max_sessions = {{ .Values.config.maxSessions }}
     max_rw_sessions = {{ .Values.config.maxRwSessions }}
 
+    [security]
+    pin_min_length = {{ .Values.config.pinMinLength }}
+    pin_max_length = {{ .Values.config.pinMaxLength }}
+    max_failed_logins = {{ .Values.config.maxFailedLogins }}
+
     [algorithms]
     enable_pqc = {{ .Values.config.enablePqc }}
 
@@ -38,4 +43,8 @@ data:
     {{- end }}
     {{- if .Values.tls.clientCaSecretName }}
     tls_client_ca = "/etc/craton-hsm/tls-client-ca/ca.crt"
+    {{- else if and .Values.tls.enabled .Values.tls.disableMtls }}
+    # tls.disableMtls=true acknowledged: the daemon refuses a non-loopback
+    # TLS bind without client auth unless told so explicitly.
+    allow_unauthenticated_tls = true
     {{- end }}

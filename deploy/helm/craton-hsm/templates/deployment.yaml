@@ -53,9 +53,6 @@ spec:
             - name: config
               mountPath: /etc/craton-hsm
               readOnly: true
-            - name: security
-              mountPath: /etc/craton-hsm/security
-              readOnly: true
             {{- if .Values.tls.enabled }}
             - name: tls
               mountPath: /etc/craton-hsm/tls
@@ -72,15 +69,17 @@ spec:
             {{- end }}
           resources:
             {{- toYaml .Values.daemon.resources | nindent 12 }}
+          # The daemon serves TLS-only gRPC without grpc.health.v1, so a gRPC
+          # probe can never pass; an accepted TCP connection is the signal.
           readinessProbe:
-            grpc:
+            tcpSocket:
               port: 5696
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 3
           livenessProbe:
-            grpc:
+            tcpSocket:
               port: 5696
             initialDelaySeconds: 15
             periodSeconds: 20
@@ -99,9 +98,6 @@ spec:
         - name: config
           configMap:
             name: {{ include "craton-hsm.fullname" . }}-config
-        - name: security
-          secret:
-            secretName: {{ include "craton-hsm.fullname" . }}-security
         {{- if .Values.tls.enabled }}
         - name: tls
           secret:
