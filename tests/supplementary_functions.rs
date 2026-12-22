@@ -566,6 +566,122 @@ fn test_10_copy_null_new_handle_ptr() {
     C_Finalize(ptr::null_mut());
 }
 
+#[test]
+fn test_10b_copy_cannot_clear_private_or_widen_usage() {
+    let session = setup_session();
+
+    let key_len: CK_ULONG = 32;
+    let ck_true: CK_BBOOL = CK_TRUE;
+    let ck_false: CK_BBOOL = CK_FALSE;
+    let mut gen_template = [
+        CK_ATTRIBUTE {
+            attr_type: CKA_VALUE_LEN,
+            p_value: &key_len as *const _ as CK_VOID_PTR,
+            value_len: std::mem::size_of::<CK_ULONG>() as CK_ULONG,
+        },
+        CK_ATTRIBUTE {
+            attr_type: CKA_PRIVATE,
+            p_value: &ck_true as *const _ as CK_VOID_PTR,
+            value_len: 1,
+        },
+        CK_ATTRIBUTE {
+            attr_type: CKA_SENSITIVE,
+            p_value: &ck_true as *const _ as CK_VOID_PTR,
+            value_len: 1,
+        },
+        CK_ATTRIBUTE {
+            attr_type: CKA_EXTRACTABLE,
+            p_value: &ck_false as *const _ as CK_VOID_PTR,
+            value_len: 1,
+        },
+        CK_ATTRIBUTE {
+            attr_type: CKA_ENCRYPT,
+            p_value: &ck_true as *const _ as CK_VOID_PTR,
+            value_len: 1,
+        },
+        CK_ATTRIBUTE {
+            attr_type: CKA_DECRYPT,
+            p_value: &ck_false as *const _ as CK_VOID_PTR,
+            value_len: 1,
+        },
+    ];
+    let mech = CK_MECHANISM {
+        mechanism: CKM_AES_KEY_GEN,
+        p_parameter: ptr::null_mut(),
+        parameter_len: 0,
+    };
+    let mut key: CK_OBJECT_HANDLE = 0;
+    assert_eq!(
+        C_GenerateKey(
+            session,
+            &mech as *const _ as *mut _,
+            gen_template.as_mut_ptr(),
+            gen_template.len() as CK_ULONG,
+            &mut key,
+        ),
+        CKR_OK
+    );
+
+    // Clearing CKA_PRIVATE (true -> false) must be rejected.
+    let mut clear_private = [CK_ATTRIBUTE {
+        attr_type: CKA_PRIVATE,
+        p_value: &ck_false as *const _ as CK_VOID_PTR,
+        value_len: 1,
+    }];
+    let mut copy_handle: CK_OBJECT_HANDLE = 0;
+    assert_eq!(
+        C_CopyObject(
+            session,
+            key,
+            clear_private.as_mut_ptr(),
+            1,
+            &mut copy_handle,
+        ),
+        CKR_ATTRIBUTE_READ_ONLY,
+        "Cannot downgrade CKA_PRIVATE from true to false on copy"
+    );
+
+    // Widening CKA_DECRYPT (false -> true) must be rejected.
+    let mut widen_decrypt = [CK_ATTRIBUTE {
+        attr_type: CKA_DECRYPT,
+        p_value: &ck_true as *const _ as CK_VOID_PTR,
+        value_len: 1,
+    }];
+    assert_eq!(
+        C_CopyObject(
+            session,
+            key,
+            widen_decrypt.as_mut_ptr(),
+            1,
+            &mut copy_handle,
+        ),
+        CKR_ATTRIBUTE_READ_ONLY,
+        "Cannot widen CKA_DECRYPT from false to true on copy"
+    );
+
+    // Narrowing CKA_ENCRYPT (true -> false) remains allowed.
+    let mut narrow_encrypt = [CK_ATTRIBUTE {
+        attr_type: CKA_ENCRYPT,
+        p_value: &ck_false as *const _ as CK_VOID_PTR,
+        value_len: 1,
+    }];
+    assert_eq!(
+        C_CopyObject(
+            session,
+            key,
+            narrow_encrypt.as_mut_ptr(),
+            1,
+            &mut copy_handle,
+        ),
+        CKR_OK,
+        "Narrowing key usage on copy should succeed"
+    );
+    assert_eq!(get_attribute(session, copy_handle, CKA_ENCRYPT)[0], 0);
+    assert_eq!(get_attribute(session, copy_handle, CKA_PRIVATE)[0], 1);
+
+    C_Finalize(ptr::null_mut());
+}
+
 // ============================================================================
 // C_DigestKey Tests
 // ============================================================================

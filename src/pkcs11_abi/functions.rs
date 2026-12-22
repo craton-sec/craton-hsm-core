@@ -4937,10 +4937,15 @@ pub extern "C" fn C_CopyObject(
                         };
                     }
                     CKA_PRIVATE => {
-                        new_obj.private = match parse_ck_bbool(value) {
+                        let requested = match parse_ck_bbool(value) {
                             Ok(v) => v,
                             Err(rv) => return rv,
                         };
+                        // PKCS#11 §5.7 / Table 15: CKA_PRIVATE cannot transition TRUE -> FALSE.
+                        if new_obj.private && !requested {
+                            return CKR_ATTRIBUTE_READ_ONLY;
+                        }
+                        new_obj.private = requested;
                     }
                     CKA_MODIFIABLE => {
                         let v = match parse_ck_bbool(value) {
@@ -4959,47 +4964,26 @@ pub extern "C" fn C_CopyObject(
                             Err(rv) => return rv,
                         };
                     }
-                    CKA_ENCRYPT => {
-                        new_obj.can_encrypt = match parse_ck_bbool(value) {
+                    CKA_ENCRYPT | CKA_DECRYPT | CKA_SIGN | CKA_VERIFY | CKA_WRAP | CKA_UNWRAP
+                    | CKA_DERIVE => {
+                        let requested = match parse_ck_bbool(value) {
                             Ok(v) => v,
                             Err(rv) => return rv,
                         };
-                    }
-                    CKA_DECRYPT => {
-                        new_obj.can_decrypt = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
+                        let flag = match attr_type {
+                            CKA_ENCRYPT => &mut new_obj.can_encrypt,
+                            CKA_DECRYPT => &mut new_obj.can_decrypt,
+                            CKA_SIGN => &mut new_obj.can_sign,
+                            CKA_VERIFY => &mut new_obj.can_verify,
+                            CKA_WRAP => &mut new_obj.can_wrap,
+                            CKA_UNWRAP => &mut new_obj.can_unwrap,
+                            _ => &mut new_obj.can_derive,
                         };
-                    }
-                    CKA_SIGN => {
-                        new_obj.can_sign = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
-                        };
-                    }
-                    CKA_VERIFY => {
-                        new_obj.can_verify = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
-                        };
-                    }
-                    CKA_WRAP => {
-                        new_obj.can_wrap = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
-                        };
-                    }
-                    CKA_UNWRAP => {
-                        new_obj.can_unwrap = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
-                        };
-                    }
-                    CKA_DERIVE => {
-                        new_obj.can_derive = match parse_ck_bbool(value) {
-                            Ok(v) => v,
-                            Err(rv) => return rv,
-                        };
+                        // Copy may narrow key usage (true -> false), never widen it (false -> true).
+                        if !*flag && requested {
+                            return CKR_ATTRIBUTE_READ_ONLY;
+                        }
+                        *flag = requested;
                     }
                     // Key material, provenance and trust stay as on the source.
                     a if crate::store::attributes::copy_keeps(a) => {

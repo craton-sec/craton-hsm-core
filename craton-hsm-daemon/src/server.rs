@@ -3045,9 +3045,19 @@ impl HsmService for HsmServiceImpl {
             new_obj.handle = new_handle_val;
 
             // Save source security attributes before releasing the read lock
+            let src_private = src.private;
             let src_sensitive = src.sensitive;
             let src_extractable = src.extractable;
             let src_modifiable = src.modifiable;
+            let src_usage = (
+                src.can_encrypt,
+                src.can_decrypt,
+                src.can_sign,
+                src.can_verify,
+                src.can_wrap,
+                src.can_unwrap,
+                src.can_derive,
+            );
 
             drop(src);
 
@@ -3066,6 +3076,12 @@ impl HsmService for HsmServiceImpl {
                     .map_err(hsm_err_to_status)?;
             }
 
+            // PKCS#11 §5.7: CKA_PRIVATE cannot weaken from TRUE to FALSE
+            if src_private && !new_obj.private {
+                return Err(Status::permission_denied(
+                    "Cannot weaken CKA_PRIVATE on copy",
+                ));
+            }
             // PKCS#11 §5.7: CKA_SENSITIVE can only be set to TRUE, never weakened
             if src_sensitive && !new_obj.sensitive {
                 return Err(Status::permission_denied(
@@ -3081,6 +3097,27 @@ impl HsmService for HsmServiceImpl {
             if !src_extractable && new_obj.extractable {
                 return Err(Status::permission_denied(
                     "Cannot weaken CKA_EXTRACTABLE on copy",
+                ));
+            }
+            let new_usage = (
+                new_obj.can_encrypt,
+                new_obj.can_decrypt,
+                new_obj.can_sign,
+                new_obj.can_verify,
+                new_obj.can_wrap,
+                new_obj.can_unwrap,
+                new_obj.can_derive,
+            );
+            if (!src_usage.0 && new_usage.0)
+                || (!src_usage.1 && new_usage.1)
+                || (!src_usage.2 && new_usage.2)
+                || (!src_usage.3 && new_usage.3)
+                || (!src_usage.4 && new_usage.4)
+                || (!src_usage.5 && new_usage.5)
+                || (!src_usage.6 && new_usage.6)
+            {
+                return Err(Status::permission_denied(
+                    "Cannot widen key usage attributes on copy",
                 ));
             }
 
@@ -4343,6 +4380,60 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::PermissionDenied, "attr {t:#x}");
         }
+    }
+
+    #[tokio::test]
+    async fn copy_cannot_weaken_private_or_widen_usage() {
+        let service = make_derive_service(false);
+        let session = user_session(&service).await;
+        let key = service
+            .generate_key(Request::new(GenerateKeyRequest {
+                session_handle: session,
+                mechanism: Some(Mechanism {
+                    mechanism_type: CKM_AES_KEY_GEN as u64,
+                    parameter: Vec::new(),
+                }),
+                template: vec![
+                    attr(CKA_VALUE_LEN, (32 as CK_ULONG).to_ne_bytes().to_vec()),
+                    attr(CKA_PRIVATE, vec![1]),
+                    attr(CKA_ENCRYPT, vec![1]),
+                    attr(CKA_DECRYPT, vec![0]),
+                ],
+            }))
+            .await
+            .expect("generate_key")
+            .into_inner()
+            .key_handle;
+
+        let err = service
+            .copy_object(Request::new(CopyObjectRequest {
+                session_handle: session,
+                object_handle: key,
+                template: vec![attr(CKA_PRIVATE, vec![0])],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let err = service
+            .copy_object(Request::new(CopyObjectRequest {
+                session_handle: session,
+                object_handle: key,
+                template: vec![attr(CKA_DECRYPT, vec![1])],
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        // Narrowing usage (CKA_ENCRYPT true -> false) remains allowed.
+        service
+            .copy_object(Request::new(CopyObjectRequest {
+                session_handle: session,
+                object_handle: key,
+                template: vec![attr(CKA_ENCRYPT, vec![0])],
+            }))
+            .await
+            .expect("narrowing usage on copy should succeed");
     }
 
     #[tokio::test]
