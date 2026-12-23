@@ -209,10 +209,6 @@ fn err_to_rv(e: HsmError) -> CK_RV {
     e.into()
 }
 
-/// Best-effort recovery of a stored key's size in bits, used by the FIPS
-/// approved-services key-size enforcement.  Returns None when the object's
-/// size is not encoded in a directly usable form (e.g. raw EC private keys).
-
 /// PKCS#11 §4.10: an operation on a CKA_ALWAYS_AUTHENTICATE key needs a
 /// C_Login(CKU_CONTEXT_SPECIFIC) after its *Init. Without it, end the matching
 /// operation(s) and return CKR_USER_NOT_LOGGED_IN.
