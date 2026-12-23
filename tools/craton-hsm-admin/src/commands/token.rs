@@ -10,6 +10,12 @@ type CliResult = Result<(), Box<dyn std::error::Error>>;
 /// Initialize a new token with the given label.
 pub fn init(config_path: &str, label: &str) -> CliResult {
     let config = load_config(config_path)?;
+    if !config.token.persist_objects {
+        return Err(
+            "[token] persist_objects is false; set persist_objects = true in craton_hsm.toml so token initialization persists to disk."
+                .into(),
+        );
+    }
     let hsm = HsmCore::new(&config);
     let token = hsm
         .slot_manager()
@@ -187,5 +193,19 @@ mod tests {
             "wipe
 "
         ));
+    }
+
+    #[test]
+    fn init_refuses_non_persistent_config() {
+        // Missing config loads defaults (persist_objects = false).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("nonexistent_craton_hsm.toml");
+        let err = super::init(cfg.to_str().unwrap(), "Test")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("persist_objects"),
+            "expected persist_objects guidance, got: {err}"
+        );
     }
 }

@@ -126,6 +126,7 @@ cargo run --release -- restore --pin 12345678 --input backup.enc
 ```toml
 [token]
 label = "DevToken"
+persist_objects = true
 storage_path = "dev_store"
 max_sessions = 100
 max_rw_sessions = 10
@@ -147,6 +148,7 @@ enabled = false
 ```toml
 [token]
 label = "ProdToken"
+persist_objects = true
 storage_path = "prod_store"
 max_sessions = 1000
 max_rw_sessions = 100

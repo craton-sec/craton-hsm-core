@@ -6,6 +6,14 @@ This runbook covers day-to-day operations for Craton HSM administrators: token s
 
 ### First-time setup
 
+Ensure `[token] persist_objects = true` is set in `craton_hsm.toml` before initializing the token (otherwise token state lives only in memory and is lost when `craton-hsm-admin` exits):
+
+```toml
+[token]
+persist_objects = true
+storage_path = "craton_hsm_store"
+```
+
 ```bash
 # 1. Initialize the token with a Security Officer (SO) PIN
 craton-hsm-admin token init --label "Production HSM"
@@ -378,6 +386,7 @@ craton-hsm-admin token init --label "My Token"
 **Solution**: Enable the encrypted persistent store:
 ```toml
 [token]
+persist_objects = true
 storage_path = "/var/lib/craton_hsm/store"
 ```
 
