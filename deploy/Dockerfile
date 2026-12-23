@@ -76,7 +76,7 @@ FROM gcr.io/distroless/cc-debian12:nonroot@sha256:acf6c2ff1cfd0e2e6e1df529e918c0
 
 LABEL org.opencontainers.image.title="Craton HSM" \
       org.opencontainers.image.description="PKCS#11 v3.0 Software HSM with post-quantum support" \
-      org.opencontainers.image.version="0.11.5" \
+      org.opencontainers.image.version="0.11.6" \
       org.opencontainers.image.vendor="Craton HSM" \
       org.opencontainers.image.licenses="Apache-2.0"
 
