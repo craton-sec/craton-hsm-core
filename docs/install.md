@@ -90,6 +90,7 @@ Craton HSM reads configuration from `craton_hsm.toml` (or the path in `CRATON_HS
 ```toml
 [token]
 label = "My HSM Token"
+persist_objects = true                  # persist token init state and objects to disk
 storage_path = "craton_hsm_store"       # redb database directory
 max_sessions = 100
 max_rw_sessions = 10
@@ -471,6 +472,8 @@ bash tests/interop/openssl_pkcs11.sh
 ```
 
 ## Using the Admin CLI
+
+Ensure `[token] persist_objects = true` is set in `craton_hsm.toml` so token initialization, PINs, and keys persist across CLI invocations.
 
 ```bash
 # Initialize token (prompts for SO PIN)

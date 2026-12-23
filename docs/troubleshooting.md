@@ -169,12 +169,13 @@ chmod 600 craton_hsm_audit.jsonl
 ### Token persistence not working (objects lost on restart)
 
 **Check**:
-1. `storage_path` is set in `[token]` config section
+1. `persist_objects = true` and `storage_path` are set in `[token]` config section
 2. The path is writable and not a symlink
 3. No other process holds an exclusive lock on the `.redb` file
 
 ```toml
 [token]
+persist_objects = true
 storage_path = "craton_hsm_store"
 ```
 
